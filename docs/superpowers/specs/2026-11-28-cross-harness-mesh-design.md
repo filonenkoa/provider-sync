@@ -181,9 +181,12 @@ Hermes или dsh, остальные установленные harness дол�
 - OpenCode и Hermes умеют только OpenAI-compatible провайдеров.
   - Цель OpenCode/Hermes получает группу, только если все её источники
     OpenAI-compatible и OpenCode-пакет (если известен) —
-    `@ai-sdk/openai-compatible` или отсутствует.
+    `@ai-sdk/openai-compatible`, `@opencode/ai/providers/openai-compatible`
+    (native 2.x) или отсутствует.
   - Иначе — skip с причиной (`non-OpenAI protocol`, `unknown OpenCode package`
     или `sources disagree on protocol`).
+  - Уже существующая запись в цели OpenCode обновляется моделями без проверки
+    пакета: пакет не переводится, запись остаётся в своей форме.
 - dsh умеет `openai-completions`, `openai-responses`, `anthropic-messages` и
   `google-generative-ai`.
   - Все источники OpenAI-compatible → в dsh пишется `openai-completions`
@@ -192,12 +195,12 @@ Hermes или dsh, остальные установленные harness дол�
   - Источники расходятся → skip `ambiguous protocol`.
   - OpenCode-источник с пакетом, который нельзя перевести в протокол dsh →
     skip `unknown OpenCode package`.
-- Известные переводы OpenCode-пакета: `@ai-sdk/openai-compatible` →
-  `openai-completions`. Остальные пакеты (`@ai-sdk/openai`, `@ai-sdk/anthropic`,
-  `@ai-sdk/google`, сторонние) в dsh не переводятся — skip
-  `unknown OpenCode package`; для OpenCode/Hermes они тоже не считаются
-  OpenAI-compatible, кроме уже существующей цели OpenCode, где запись просто
-  дополняется моделями.
+- Известные переводы OpenCode-пакета: `@ai-sdk/openai-compatible` и
+  `@opencode/ai/providers/openai-compatible` → `openai-completions`.
+  Остальные пакеты (`@ai-sdk/openai`, `@ai-sdk/anthropic`, `@ai-sdk/google`,
+  сторонние) в dsh не переводятся — skip `unknown OpenCode package`; для
+  OpenCode/Hermes они тоже не считаются OpenAI-compatible, кроме уже
+  существующей цели OpenCode, где запись просто дополняется моделями.
 - Провайдер, уже существующий в dsh и не существующий в OpenCode/Hermes,
   копируется в них только по правилу OpenAI-compatible; иначе эти цели
   пропускаются, а dsh не трогается (он уже там).
