@@ -9,6 +9,7 @@ import readline from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { detectBackend, listCredentials } from "../lib/opencode-auth.js";
 import { emptyState, normalizeState, excludeModels, restoreModels, dropProvider, filterServerModels, hiddenCount } from "../lib/state.js";
+import { groupSources, chooseProtocol, chooseProviderId, planTarget } from "../lib/mesh.js";
 import { updateRepo, formatVersion } from "../lib/update.js";
 import { createHash } from "node:crypto";
 
@@ -2031,6 +2032,230 @@ async function syncDsh({ apply }) {
   return { status: "applied", changes, providers: edits.length, file: st.file };
 }
 
+// ---------- cross-harness mesh ----------
+// Every harness is a source; mesh copies a provider it is missing from the
+// others. It only adds and enriches: removals stay with the server sync and
+// `remove`. Sources are read from all installed harnesses, writes go only to
+// the selected --target.
+export function opencodeMeshSources(cfg, auth = loadAuth()) {
+  const out = [];
+  for (const id of providerIds(cfg)) {
+    const { shape, entry } = providerShape(cfg, id);
+    if (!entry || typeof entry !== "object") continue;
+    const baseURL = entryBaseURL(shape, entry);
+    if (!baseURL) continue;
+    const models = [];
+    for (const [mid, m] of Object.entries(entry.models || {})) {
+      if (!m || typeof m !== "object") continue;
+      models.push({
+        id: mid,
+        ctx: typeof m.limit?.context === "number" ? m.limit.context : null,
+        input: entryInputMods(shape, m),
+        releaseDate: m.releaseDate ?? m.release_date ?? null,
+      });
+    }
+    let key = { kind: "none" };
+    const ck = configApiKey(cfg, id);
+    const ref = ck ? envRef(ck) : null;
+    if (ref) key = { kind: "env", ref };
+    else if (ck && ck !== "dummy") key = { kind: "literal", value: ck };
+    else {
+      // a database key can be used for probing but is never copied out
+      const c = credentialFor(id, auth, cfg);
+      if (c.key && c.key !== "dummy") key = { kind: "store", value: c.key };
+      else if (c.state === "stored" || c.state === "unknown") key = { kind: "store" };
+    }
+    out.push({ target: "opencode", id, name: entry.name || id, baseURL, api: entry.api || null, pkg: entry.package ?? entry.npm ?? null, models, key, enabled: true, writable: true, why: null });
+  }
+  return out;
+}
+
+export function hermesMeshSources(text, { cfg = {}, auth = {} } = {}) {
+  const out = [];
+  let h;
+  try { h = hermesDocs(text); } catch { return out; }
+  for (const e of h.entries) {
+    if (!e || e.enabled === false || !e.base_url) continue;
+    const models = (e.models || [])
+      .filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id)
+      .map((m) => ({ id: m.id, ctx: typeof m.ctx === "number" ? m.ctx : null, input: null, releaseDate: null }));
+    let key = { kind: "none" };
+    const raw = typeof e.api_key === "string" ? e.api_key : null;
+    if (e.key_env) key = { kind: "env", ref: e.key_env };
+    else if (raw && raw.startsWith("${") && raw.endsWith("}")) key = { kind: "env", ref: raw.slice(2, -1) };
+    else if (raw && raw !== "dummy") key = { kind: "literal", value: raw };
+    else {
+      // a key from ~/.hermes/.env is probe-only, like OpenCode's database
+      const hk = hermesKey(e, cfg, auth);
+      if (hk?.key && hk.key !== "dummy") key = { kind: "store", value: hk.key };
+    }
+    out.push({ target: "hermes", id: e.key || e.name || e.base_url, name: e.name || e.key || e.base_url, baseURL: e.base_url, api: e.api || null, pkg: null, models, key, enabled: e.enabled !== false, writable: !e.flow, why: e.flow ? "the entry is written in flow style" : null });
+  }
+  return out;
+}
+
+export function dshMeshSources(st) {
+  const out = [];
+  let providers;
+  try { providers = dshProvidersOf(st); } catch { return out; }
+  for (const [pid, p] of Object.entries(providers)) {
+    if (!p || typeof p !== "object" || Array.isArray(p) || !p.baseURL) continue;
+    const models = Array.isArray(p.models)
+      ? p.models.filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id)
+        .map((m) => ({ id: m.id, ctx: typeof m.contextWindow === "number" ? m.contextWindow : null, input: Array.isArray(m.input) ? m.input : null, releaseDate: null }))
+      : [];
+    let key = { kind: "none" };
+    if (typeof p.apiKeyEnv === "string" && p.apiKeyEnv) key = { kind: "env", ref: p.apiKeyEnv };
+    else {
+      const dk = dshKeyOf(p, pid);
+      if (dk.key && dk.key !== "dummy") key = { kind: "store", value: dk.key };
+      else if (["stored", "opaque", "grant"].includes(dk.state)) key = { kind: "store" };
+    }
+    out.push({ target: "dsh", id: pid, name: p.displayName || pid, baseURL: p.baseURL, api: p.api || "openai-completions", pkg: null, models, key, enabled: true, writable: true, why: null });
+  }
+  return out;
+}
+
+const meshModel = (m) => ({ id: m.id, ctx: typeof m.ctx === "number" ? m.ctx : null, input: Array.isArray(m.input) ? m.input : null, releaseDate: null });
+
+// what a harness already holds for a group's server, in the shape planTarget
+// expects: models and whether it has a key that actually works
+function opencodeMeshExisting(group, cfg, auth) {
+  for (const id of providerIds(cfg)) {
+    const { shape, entry } = providerShape(cfg, id);
+    if (normUrl(entryBaseURL(shape, entry)) !== group.key) continue;
+    const models = [];
+    for (const [mid, m] of Object.entries(entry?.models || {})) {
+      if (!m || typeof m !== "object") continue;
+      models.push({ id: mid, ctx: typeof m.limit?.context === "number" ? m.limit.context : null, input: entryInputMods(shape, m) });
+    }
+    const c = credentialFor(id, auth, cfg);
+    const hasKey = (c.state === "value" && !!c.key && c.key !== "dummy") || c.state === "stored";
+    return { id, models, hasKey };
+  }
+  return null;
+}
+
+const meshKeyLabel = (key) => key.kind === "literal" ? "key copied" : key.kind === "env" ? "key reference copied" : "key not copied";
+const meshKeyRaw = (key) => key.kind === "literal" ? key.value : key.kind === "env" ? `{env:${key.ref}}` : null;
+const meshPlural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+
+async function probeMeshGroup(group, key) {
+  let status = "offline", models = [], error = null;
+  const protocol = chooseProtocol(group, "opencode").ok ? "openai-completions"
+    : chooseProtocol(group, "dsh").ok ? chooseProtocol(group, "dsh").api : null;
+  if (!protocol) return { status: "skip", models: [], error: null };
+  try {
+    const pr = protocol === "openai-completions"
+      ? await probeCached(group.baseURL, key)
+      : await probeDshCached(group.baseURL, protocol, key);
+    if (pr.kind === "offline" || pr.kind === "unsupported") {
+      error = pr.error || (pr.status ? `HTTP ${pr.status}` : "no answer");
+    } else if (pr.kind === "auth") {
+      status = "auth";
+    } else {
+      const list = await fetchModels(pr, group.baseURL, key);
+      models = list.filter((m) => m && m.id && !m.skip).map(meshModel);
+      status = models.length ? "ok" : "zero";
+    }
+  } catch (e) {
+    error = e.message;
+  }
+  return { status, models, error };
+}
+
+async function runMesh({ apply, target, auth, state, out }) {
+  const report = [], written = [];
+  let changes = 0;
+  if (flags.provider) return { summary: "skipped — --provider", report, written, changes };
+  const selected = target === "all" ? ["opencode", "hermes", "dsh"] : [target];
+  // read sources from every installed harness
+  const sources = [];
+  const haveOc = existsSync(CFG);
+  const ocCfg = haveOc ? loadCfg() : {};
+  if (haveOc) sources.push(...opencodeMeshSources(ocCfg, auth));
+  if (existsSync(HERMES_CFG))
+    try { sources.push(...hermesMeshSources(readFileSync(HERMES_CFG, "utf8"), { cfg: ocCfg, auth })); } catch {}
+  if (existsSync(DSH_HOME)) {
+    let st = null;
+    try { st = dshState(); } catch {}
+    if (st && st.kind !== "empty" && !st.error && !dshHomeOverride())
+      try { sources.push(...dshMeshSources(st)); } catch {}
+  }
+  const groups = groupSources(sources);
+  const ocTaken = new Map();
+  if (haveOc)
+    for (const id of providerIds(ocCfg)) {
+      const { shape, entry } = providerShape(ocCfg, id);
+      const u = entryBaseURL(shape, entry);
+      if (u) ocTaken.set(id, u);
+    }
+  const wanted = [];
+  for (const g of groups) {
+    const existing = haveOc ? opencodeMeshExisting(g, ocCfg, auth) : null;
+    if (selected.includes("opencode")) wanted.push({ g, target: "opencode", existing });
+  }
+  // one probe per server, only for a group at least one target is missing
+  const probes = new Map();
+  for (const w of wanted) {
+    if (w.existing || probes.has(w.g.key)) continue;
+    const k = w.g.key;
+    const key = k.kind === "literal" ? k.value
+      : k.kind === "env" ? derefKey(`{env:${k.ref}}`)
+      : k.kind === "store" ? k.value ?? null
+      : flags.key || null;
+    probes.set(w.g.key, await probeMeshGroup(w.g, key));
+  }
+  const plans = [];
+  for (const w of wanted) {
+    const probe = probes.get(w.g.key) || null;
+    const plan = planTarget(w.g, { target: w.target, existing: w.existing, probe, state, taken: ocTaken });
+    plans.push({ ...w, plan, probe });
+  }
+  const pending = plans.filter(({ plan }) => ["create", "update", "key"].includes(plan.action));
+  changes = pending.length;
+  for (const { g, target: t, plan, probe } of plans) {
+    if (plan.action === "skip") { report.push(`${t} ${plan.id || g.displayName}: skipped — ${plan.why}`); continue; }
+    if (plan.action === "none") continue;
+    // the provider's origin is the first harness that knew it; `plan.from` is
+    // the origin of the added models (server when the live listing won)
+    const origin = g.sources?.[0]?.target || plan.from;
+    const offline = probe?.status === "offline" ? "; cached; server offline" : probe?.status === "auth" ? "; cached; the server rejected the key" : "";
+    if (plan.action === "create")
+      report.push(`${t} + ${plan.id} (from ${origin}, ${meshPlural(plan.added.length, "model")}, ${meshKeyLabel(plan.key)}${offline})`);
+    else if (plan.action === "update")
+      report.push(`${t} ~ ${plan.id}: ${plan.added.map((m) => "+" + m.id).join(", ")} (from ${origin}${offline})`);
+    else if (plan.action === "key")
+      report.push(`${t} ~ ${plan.id}: ${meshKeyLabel(plan.key)}${offline}`);
+  }
+  if (apply && pending.length && haveOc) {
+    const outSize = out ?? 65536;
+    let providers = 0, models = 0;
+    for (const { g, plan } of pending) {
+      const shape = providerShape(ocCfg, plan.id).shape;
+      const entry = providerShape(ocCfg, plan.id).entry;
+      const today = todayIso();
+      const next = { ...(entry?.models || {}) };
+      for (const m of plan.added) {
+        const date = m.releaseDate && releaseFresh(m.releaseDate, today) ? m.releaseDate : today;
+        next[m.id] = upsertEntry(null, { id: m.id, ctx: m.ctx, input: m.input }, { out: outSize, shape, today: date });
+        models++;
+      }
+      upsertOpencodeProvider(ocCfg, { id: plan.id, name: plan.name, base: g.baseURL, models: next, key: meshKeyRaw(plan.key) });
+      providers++;
+    }
+    saveCfg(ocCfg);
+    reportValidate(ocCfg);
+    written.push(`  opencode  ${disp(CFG)}  ${providers} provider(s), ${models} model(s)`);
+  }
+  let summary = "";
+  if (pending.length) {
+    if (apply) summary = "";
+    else summary = `${pending.length} change(s) pending — re-run with --apply to write`;
+  } else summary = "in sync";
+  return { summary, report, written, changes };
+}
+
 // ---------- validation ----------
 // What OpenCode itself accepts, per its published schema
 // (https://opencode.ai/config.json — `ProviderConfig` for a legacy
@@ -3205,6 +3430,13 @@ async function cmdSync() {
     if (dr?.status === "applied") written.push(`  dsh       ${disp(dr.file)}  ${dr.changes} change(s) in ${dr.providers} provider(s)`);
     else if (dr && ["absent", "empty", "refused", "overridden"].includes(dr.status)) written.push(`  dsh       ${disp(DSH_HOME)}  skipped — ${dr.why}`);
   }
+  const mesh = await runMesh({ apply, target, auth, state, out: numFlag(flags.output, 1) ?? 65536 });
+  if (mesh.summary) console.log(`mesh: ${mesh.summary}`);
+  if (mesh.report.length) {
+    console.log("mesh:");
+    for (const l of mesh.report) console.log("  " + l);
+  }
+  written.push(...mesh.written);
   if (written.length) { console.log("written:"); for (const w of written) console.log(w); }
 }
 
