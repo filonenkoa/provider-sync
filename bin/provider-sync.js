@@ -2123,17 +2123,77 @@ const meshModel = (m) => ({ id: m.id, ctx: typeof m.ctx === "number" ? m.ctx : n
 function opencodeMeshExisting(group, cfg, auth) {
   for (const id of providerIds(cfg)) {
     const { shape, entry } = providerShape(cfg, id);
-    if (normUrl(entryBaseURL(shape, entry)) !== group.key) continue;
+    if (normUrl(entryBaseURL(shape, entry)) !== group.normKey) continue;
     const models = [];
     for (const [mid, m] of Object.entries(entry?.models || {})) {
       if (!m || typeof m !== "object") continue;
       models.push({ id: mid, ctx: typeof m.limit?.context === "number" ? m.limit.context : null, input: entryInputMods(shape, m) });
     }
     const c = credentialFor(id, auth, cfg);
+    const ck = configApiKey(cfg, id);
     const hasKey = (c.state === "value" && !!c.key && c.key !== "dummy") || c.state === "stored";
-    return { id, models, hasKey };
+    const key = ck ? (envRef(ck) ? { kind: "env", ref: envRef(ck) } : ck === "dummy" ? { kind: "none" } : { kind: "literal", value: ck })
+      : c.state === "unresolved" ? { kind: "env", ref: c.ref }
+      : c.state === "value" && c.key && c.key !== "dummy" ? { kind: "literal", value: c.key }
+      : { kind: "none" };
+    return { id, models, hasKey, key };
   }
   return null;
+}
+
+function dshMeshExisting(group, st) {
+  let providers;
+  try { providers = dshProvidersOf(st); } catch { return null; }
+  for (const [pid, p] of Object.entries(providers)) {
+    if (!p || typeof p !== "object" || Array.isArray(p) || !p.baseURL) continue;
+    if (normUrl(p.baseURL) !== group.normKey) continue;
+    const models = Array.isArray(p.models)
+      ? p.models.filter((m) => m && typeof m === "object" && m.id).map((m) => ({ id: m.id, ctx: typeof m.contextWindow === "number" ? m.contextWindow : null, input: Array.isArray(m.input) ? m.input : null }))
+      : [];
+    const dk = dshKeyOf(p, pid);
+    const hasKey = (!!dk.key && dk.key !== "dummy") || ["stored", "opaque", "grant"].includes(dk.state);
+    const key = typeof p.apiKeyEnv === "string" && p.apiKeyEnv ? { kind: "env", ref: p.apiKeyEnv }
+      : dk.state === "env" && dk.ref ? { kind: "env", ref: dk.ref }
+      : dk.key && dk.key !== "dummy" ? { kind: "literal", value: dk.key }
+      : { kind: "none" };
+    return { id: pid, models, hasKey, key };
+  }
+  return null;
+}
+
+// a Hermes group can register the same server in both surfaces (and in
+// several copies): every writable copy is one target entry
+function hermesMeshExisting(group, text, cfg, auth) {
+  let h;
+  try { h = hermesDocs(text); } catch { return null; }
+  const matches = h.entries.filter((e) => e && normUrl(e.base_url) === group.normKey);
+  if (!matches.length) return null;
+  const writable = matches.filter((e) => !e.flow && e.enabled !== false);
+  if (!writable.length) {
+    if (matches.some((e) => e.enabled === false)) return { skipWhy: "target entry is disabled" };
+    return { skipWhy: "exists in a flow-style entry, cannot rewrite" };
+  }
+  const models = [];
+  const seen = new Set();
+  for (const e of writable)
+    for (const m of e.models || [])
+      if (m && m.id && !seen.has(m.id)) {
+        seen.add(m.id);
+        models.push({ id: m.id, ctx: typeof m.ctx === "number" ? m.ctx : null, input: null });
+      }
+  const hasKey = writable.every((e) => {
+    const k = hermesKey(e, cfg, auth);
+    return !!k?.key && k.key !== "dummy";
+  });
+  const keyOf = (e) => {
+    const raw = typeof e.api_key === "string" ? e.api_key : null;
+    if (e.key_env) return { kind: "env", ref: e.key_env };
+    if (raw && raw.startsWith("${") && raw.endsWith("}")) return { kind: "env", ref: raw.slice(2, -1) };
+    if (raw && raw !== "dummy") return { kind: "literal", value: raw };
+    return { kind: "none" };
+  };
+  const first = writable[0];
+  return { id: first.key || first.name || group.normKey, models, hasKey, key: keyOf(first) };
 }
 
 const meshKeyLabel = (key) => key.kind === "literal" ? "key copied" : key.kind === "env" ? "key reference copied" : "key not copied";
@@ -2174,14 +2234,18 @@ async function runMesh({ apply, target, auth, state, out }) {
   const haveOc = existsSync(CFG);
   const ocCfg = haveOc ? loadCfg() : {};
   if (haveOc) sources.push(...opencodeMeshSources(ocCfg, auth));
-  if (existsSync(HERMES_CFG))
-    try { sources.push(...hermesMeshSources(readFileSync(HERMES_CFG, "utf8"), { cfg: ocCfg, auth })); } catch {}
+  const hermesText = existsSync(HERMES_CFG) ? readFileSync(HERMES_CFG, "utf8") : null;
+  if (hermesText != null)
+    try { sources.push(...hermesMeshSources(hermesText, { cfg: ocCfg, auth })); } catch {}
+  let dshSt = null;
   if (existsSync(DSH_HOME)) {
-    let st = null;
-    try { st = dshState(); } catch {}
-    if (st && st.kind !== "empty" && !st.error && !dshHomeOverride())
-      try { sources.push(...dshMeshSources(st)); } catch {}
+    try { dshSt = dshState(); } catch {}
+    // a home-level patch overrides the profile: its entries are not this
+    // profile's catalog, so they must not become mesh sources
+    if (dshSt && (dshSt.kind === "empty" || dshSt.error || dshHomeOverride())) dshSt = null;
   }
+  if (dshSt)
+    try { sources.push(...dshMeshSources(dshSt)); } catch {}
   const groups = groupSources(sources);
   const ocTaken = new Map();
   if (haveOc)
@@ -2192,23 +2256,33 @@ async function runMesh({ apply, target, auth, state, out }) {
     }
   const wanted = [];
   for (const g of groups) {
-    const existing = haveOc ? opencodeMeshExisting(g, ocCfg, auth) : null;
-    if (selected.includes("opencode")) wanted.push({ g, target: "opencode", existing });
+    if (selected.includes("opencode") && haveOc)
+      wanted.push({ g, target: "opencode", existing: opencodeMeshExisting(g, ocCfg, auth), skipWhy: null });
+    if (selected.includes("hermes") && hermesText != null) {
+      const e = hermesMeshExisting(g, hermesText, ocCfg, auth);
+      wanted.push({ g, target: "hermes", existing: e && !e.skipWhy ? e : null, skipWhy: e?.skipWhy || null });
+    }
+    if (selected.includes("dsh") && dshSt)
+      wanted.push({ g, target: "dsh", existing: dshMeshExisting(g, dshSt), skipWhy: null });
   }
   // one probe per server, only for a group at least one target is missing
   const probes = new Map();
   for (const w of wanted) {
-    if (w.existing || probes.has(w.g.key)) continue;
-    const k = w.g.key;
-    const key = k.kind === "literal" ? k.value
-      : k.kind === "env" ? derefKey(`{env:${k.ref}}`)
-      : k.kind === "store" ? k.value ?? null
+    if (w.existing || w.skipWhy || probes.has(w.g.normKey)) continue;
+    const cred = w.g.key;
+    const key = cred.kind === "literal" ? cred.value
+      : cred.kind === "env" ? derefKey(`{env:${cred.ref}}`)
+      : cred.kind === "store" ? cred.value ?? null
       : flags.key || null;
-    probes.set(w.g.key, await probeMeshGroup(w.g, key));
+    probes.set(w.g.normKey, await probeMeshGroup(w.g, key));
   }
   const plans = [];
   for (const w of wanted) {
-    const probe = probes.get(w.g.key) || null;
+    if (w.skipWhy) {
+      plans.push({ ...w, probe: null, plan: { action: "skip", id: null, why: w.skipWhy, added: [], models: [], key: { kind: "none" } } });
+      continue;
+    }
+    const probe = probes.get(w.g.normKey) || null;
     const plan = planTarget(w.g, { target: w.target, existing: w.existing, probe, state, taken: ocTaken });
     plans.push({ ...w, plan, probe });
   }
@@ -2220,33 +2294,77 @@ async function runMesh({ apply, target, auth, state, out }) {
     // the provider's origin is the first harness that knew it; `plan.from` is
     // the origin of the added models (server when the live listing won)
     const origin = g.sources?.[0]?.target || plan.from;
-    const offline = probe?.status === "offline" ? "; cached; server offline" : probe?.status === "auth" ? "; cached; the server rejected the key" : "";
+    const offline = probe?.status === "offline" ? " — cached; server offline" : probe?.status === "auth" ? " — cached; the server rejected the key" : "";
     if (plan.action === "create")
-      report.push(`${t} + ${plan.id} (from ${origin}, ${meshPlural(plan.added.length, "model")}, ${meshKeyLabel(plan.key)}${offline})`);
+      report.push(`${t} + ${plan.id} (from ${origin}, ${meshPlural(plan.added.length, "model")}, ${meshKeyLabel(plan.key)})${offline}`);
     else if (plan.action === "update")
-      report.push(`${t} ~ ${plan.id}: ${plan.added.map((m) => "+" + m.id).join(", ")} (from ${origin}${offline})`);
+      report.push(`${t} ~ ${plan.id}: ${plan.added.map((m) => "+" + m.id).join(", ")} (from ${origin})${offline}`);
     else if (plan.action === "key")
       report.push(`${t} ~ ${plan.id}: ${meshKeyLabel(plan.key)}${offline}`);
   }
-  if (apply && pending.length && haveOc) {
-    const outSize = out ?? 65536;
-    let providers = 0, models = 0;
-    for (const { g, plan } of pending) {
-      const shape = providerShape(ocCfg, plan.id).shape;
-      const entry = providerShape(ocCfg, plan.id).entry;
-      const today = todayIso();
-      const next = { ...(entry?.models || {}) };
-      for (const m of plan.added) {
-        const date = m.releaseDate && releaseFresh(m.releaseDate, today) ? m.releaseDate : today;
-        next[m.id] = upsertEntry(null, { id: m.id, ctx: m.ctx, input: m.input }, { out: outSize, shape, today: date });
-        models++;
+  const outSize = out ?? 65536;
+  if (apply && pending.length) {
+    // OpenCode: one write for every plan, in the file's own shape
+    const ocPending = pending.filter((p) => p.target === "opencode");
+    if (ocPending.length && haveOc) {
+      let providers = 0, models = 0;
+      for (const { g, plan } of ocPending) {
+        const { shape, entry } = providerShape(ocCfg, plan.id);
+        const today = todayIso();
+        const next = { ...(entry?.models || {}) };
+        for (const m of plan.added) {
+          const date = m.releaseDate && releaseFresh(m.releaseDate, today) ? m.releaseDate : today;
+          next[m.id] = upsertEntry(null, { id: m.id, ctx: m.ctx, input: m.input }, { out: outSize, shape, today: date });
+          models++;
+        }
+        upsertOpencodeProvider(ocCfg, { id: plan.id, name: plan.name, base: g.baseURL, models: next, key: meshKeyRaw(plan.key) });
+        providers++;
       }
-      upsertOpencodeProvider(ocCfg, { id: plan.id, name: plan.name, base: g.baseURL, models: next, key: meshKeyRaw(plan.key) });
-      providers++;
+      saveCfg(ocCfg);
+      reportValidate(ocCfg);
+      written.push(`  opencode  ${disp(CFG)}  ${providers} provider(s), ${models} model(s)`);
     }
-    saveCfg(ocCfg);
-    reportValidate(ocCfg);
-    written.push(`  opencode  ${disp(CFG)}  ${providers} provider(s), ${models} model(s)`);
+    // Hermes: hermesUpsert replaces the models block, so pass the union
+    const hPending = pending.filter((p) => p.target === "hermes");
+    if (hPending.length && hermesText != null) {
+      let providers = 0, models = 0;
+      for (const { g, plan } of hPending) {
+        let r;
+        try {
+          r = hermesUpsert({
+            // a new Hermes entry is named like `add` names it: by provider id
+            name: plan.action === "create" ? plan.id : plan.name, base: g.baseURL, key: meshKeyRaw(plan.key),
+            keyName: hermesProviderKey(plan.id),
+            // a new entry needs a default; an existing one keeps its default_model
+            model: plan.action === "create" ? plan.models[0]?.id || null : null,
+            models: plan.models.map((m) => ({ id: m.id, ctx: m.ctx ?? null })),
+            dryRun: false,
+          });
+        } catch (e) { r = { status: "error", why: e.message }; }
+        if (r.status === "created" || r.status === "updated") { providers++; models += plan.added.length; }
+        else report.push(`hermes ${plan.id}: skipped — ${r.why}`);
+      }
+      if (providers) written.push(`  hermes    ${disp(HERMES_CFG)}  ${providers} provider(s), ${models} model(s)`);
+    }
+    // dsh: its writer also replaces the models list, so pass the union
+    const dPending = pending.filter((p) => p.target === "dsh");
+    if (dPending.length && dshSt) {
+      let providers = 0, models = 0;
+      for (const { g, plan } of dPending) {
+        let r;
+        try {
+          r = dshUpsert({
+            id: plan.id, name: plan.name, base: g.baseURL, api: plan.protocol,
+            keyRaw: meshKeyRaw(plan.key),
+            models: plan.models.map((m) => ({ id: m.id, ctx: m.ctx ?? null, input: m.input })),
+            create: false,
+          });
+        } catch (e) { r = { status: "error", why: e.message }; }
+        if (r.status === "created" || r.status === "updated") { providers++; models += plan.added.length; }
+        else report.push(`dsh ${plan.id}: skipped — ${r.why}`);
+      }
+      if (providers) written.push(`  dsh       ${disp(dshSt.file || DSH_HOME)}  ${providers} provider(s), ${models} model(s)`);
+    }
   }
   let summary = "";
   if (pending.length) {
