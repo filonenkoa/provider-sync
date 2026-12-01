@@ -56,11 +56,11 @@ test("a machine with no OpenCode traces keeps the not-found line", async () => {
   assert.match(out, /opencode .*not found — skipped/);
 });
 
-test("a fresh install with --target opencode still asks for add instead of inventing one", async () => {
+test("a fresh install with --target opencode is not an error, and nothing to mesh writes no config", async () => {
   const home = freshInstall();
-  await assert.rejects(
-    runCliAsyncP(home, ["sync", "--target", "opencode"], dataEnv(home)),
-    /no .*opencode\.jsonc\nadd a provider first: provider-sync add <id> <baseURL>/,
-  );
-  assert.equal(existsSync(path.join(home, ".config/opencode/opencode.jsonc")), false);
+  const out = flat(await runCliAsyncP(home, ["sync", "--target", "opencode"], dataEnv(home)));
+  assert.match(out, /no config file/);
+  assert.match(out, /mesh: in sync/);
+  assert.equal(existsSync(path.join(home, ".config/opencode/opencode.jsonc")), false,
+    "with no source to mesh from there is nothing to create");
 });

@@ -447,3 +447,76 @@ test("a disabled target entry is not rewritten or duplicated", async () => {
   assert.equal((y.match(/^ {2}oc:$/gm) || []).length, 1);
   assert.match(y, /enabled: false/);
 });
+
+test("--target limits writes but not source reads", async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_EMPTY,
+    ".dsh/profiles/web/cordis.patch.yml": `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      dp:
+        api: openai-completions
+        baseURL: ${url}
+        models:
+          - id: d-1
+`,
+  });
+  await sync(home, ["--apply", "--target", "opencode"]);
+  assert.ok(JSON.parse(read(home, ".config/opencode/opencode.jsonc")).provider.dp);
+  // the dsh file is unchanged: it was a source, not a target
+  assert.doesNotMatch(read(home, ".dsh/profiles/web/cordis.patch.yml"), /opencode/);
+});
+
+test("--dry-run wins over --apply and writes nothing", async () => {
+  const home = homeWith({ ".config/opencode/opencode.jsonc": OC_EMPTY, ".hermes/config.yaml": hermesWith(url) });
+  const before = read(home, ".config/opencode/opencode.jsonc");
+  await sync(home, ["--apply", "--dry-run", "--target", "opencode"]);
+  assert.equal(read(home, ".config/opencode/opencode.jsonc"), before);
+});
+
+test("a colliding source id falls back to host-port", async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": JSON.stringify({ provider: { hm: { name: "Other", npm: "@ai-sdk/openai-compatible", options: { baseURL: "http://127.0.0.1:1/v1" }, models: {} } } }, null, 2),
+    ".hermes/config.yaml": hermesWith(url),
+  });
+  await sync(home, ["--apply", "--target", "opencode"]);
+  const cfg = JSON.parse(read(home, ".config/opencode/opencode.jsonc"));
+  const ids = Object.keys(cfg.provider).filter((id) => id !== "hm");
+  assert.equal(ids.length, 1);
+  assert.match(ids[0], /^127-0-0-1-\d+$/);
+});
+
+test("a second apply is idempotent", async () => {
+  const home = homeWith({ ".config/opencode/opencode.jsonc": OC_EMPTY, ".hermes/config.yaml": hermesWith(url) });
+  await sync(home, ["--apply", "--target", "opencode"]);
+  const out = await sync(home, ["--apply", "--target", "opencode"]);
+  assert.match(out, /mesh: in sync/);
+});
+
+test("a symlinked OpenCode config stays a symlink", async () => {
+  const home = homeWith({
+    "dotfiles/opencode.jsonc": OC_EMPTY,
+    ".hermes/config.yaml": hermesWith(url),
+  });
+  mkdirSync(path.join(home, ".config/opencode"), { recursive: true });
+  const { symlinkSync } = await import("node:fs");
+  symlinkSync(path.join(home, "dotfiles/opencode.jsonc"), path.join(home, ".config/opencode/opencode.jsonc"));
+  await sync(home, ["--apply", "--target", "opencode"]);
+  const st = (await import("node:fs")).lstatSync(path.join(home, ".config/opencode/opencode.jsonc"));
+  assert.equal(st.isSymbolicLink(), true);
+  assert.match(read(home, "dotfiles/opencode.jsonc"), /"hm"/);
+});
+
+test("an installed 2.x OpenCode with no config gets a native one", async () => {
+  const home = homeWith({
+    ".local/share/opencode/opencode.db": "",
+    ".hermes/config.yaml": hermesWith(url),
+  });
+  const out = await syncEnv(home, ["--apply", "--target", "opencode"], { XDG_DATA_HOME: path.join(home, ".local/share") });
+  assert.match(out, /new config file/);
+  const cfg = JSON.parse(read(home, ".config/opencode/opencode.jsonc"));
+  assert.ok(cfg.providers.hm);
+  assert.equal(cfg.provider, undefined);
+  assert.match(JSON.stringify(cfg.providers.hm.models["h-1"]), /releaseDate/);
+});

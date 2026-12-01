@@ -2229,10 +2229,17 @@ async function runMesh({ apply, target, auth, state, out }) {
   let changes = 0;
   if (flags.provider) return { summary: "skipped — --provider", report, written, changes };
   const selected = target === "all" ? ["opencode", "hermes", "dsh"] : [target];
-  // read sources from every installed harness
+  // `--target opencode` is explicit and creates a config even where OpenCode is
+  // absent (matching `add`); on `--target all` a machine with no OpenCode trace
+  // has nothing to write there, so that target is skipped
+  const ocOnDisk = existsSync(CFG);
+  const ocActive = selected.includes("opencode") && (target === "opencode" || opencodeInstalled());
+  const fresh = ocActive && !ocOnDisk;
+  // a fresh 2.x install gets a native config, a 1.x install the legacy shape
+  const ocCfg = ocOnDisk ? loadCfg() : ocActive ? (authInDb ? { providers: {} } : { provider: {} }) : {};
+  // read sources from every installed harness, even when OpenCode is not a target
   const sources = [];
-  const haveOc = existsSync(CFG);
-  const ocCfg = haveOc ? loadCfg() : {};
+  const haveOc = ocOnDisk;
   if (haveOc) sources.push(...opencodeMeshSources(ocCfg, auth));
   const hermesText = existsSync(HERMES_CFG) ? readFileSync(HERMES_CFG, "utf8") : null;
   if (hermesText != null)
@@ -2266,8 +2273,10 @@ async function runMesh({ apply, target, auth, state, out }) {
       const u = entryBaseURL(shape, entry);
       if (u) ocDisabledUrls.add(normUrl(u));
     }
+  if (selected.includes("opencode") && !ocActive && groups.length)
+    report.push("opencode: skipped — opencode not installed");
   for (const g of groups) {
-    if (selected.includes("opencode") && haveOc) {
+    if (selected.includes("opencode") && ocActive) {
       const existing = opencodeMeshExisting(g, ocCfg, auth);
       const id = chooseProviderId(g, { existingId: existing?.id || null, taken: ocTaken }).id;
       const disabled = ocDisabled.has(id) || (existing && ocDisabled.has(existing.id))
@@ -2312,8 +2321,10 @@ async function runMesh({ apply, target, auth, state, out }) {
     // the origin of the added models (server when the live listing won)
     const origin = g.sources?.[0]?.target || plan.from;
     const offline = probe?.status === "offline" ? " — cached; server offline" : probe?.status === "auth" ? " — cached; the server rejected the key" : "";
+    // a fresh config is created by this run; say so where `add` says it
+    const freshNote = t === "opencode" && fresh ? ", new config file" : "";
     if (plan.action === "create")
-      report.push(`${t} + ${plan.id} (from ${origin}, ${meshPlural(plan.added.length, "model")}, ${meshKeyLabel(plan.key)})${offline}`);
+      report.push(`${t} + ${plan.id} (from ${origin}, ${meshPlural(plan.added.length, "model")}, ${meshKeyLabel(plan.key)}${freshNote})${offline}`);
     else if (plan.action === "update")
       report.push(`${t} ~ ${plan.id}: ${plan.added.map((m) => "+" + m.id).join(", ")} (from ${origin})${offline}`);
     else if (plan.action === "key")
@@ -2323,7 +2334,7 @@ async function runMesh({ apply, target, auth, state, out }) {
   if (apply && pending.length) {
     // OpenCode: one write for every plan, in the file's own shape
     const ocPending = pending.filter((p) => p.target === "opencode");
-    if (ocPending.length && haveOc) {
+    if (ocPending.length && ocActive) {
       let providers = 0, models = 0;
       for (const { g, plan } of ocPending) {
         const { shape, entry } = providerShape(ocCfg, plan.id);
@@ -2339,7 +2350,8 @@ async function runMesh({ apply, target, auth, state, out }) {
       }
       saveCfg(ocCfg);
       reportValidate(ocCfg);
-      written.push(`  opencode  ${disp(CFG)}  ${providers} provider(s), ${models} model(s)`);
+      if (fresh) console.log(`created ${CFG}`);
+      written.push(`  opencode  ${disp(CFG)}  ${providers} provider(s), ${models} model(s)${fresh ? ", new config file" : ""}`);
     }
     // Hermes: hermesUpsert replaces the models block, so pass the union
     const hPending = pending.filter((p) => p.target === "hermes");
@@ -3461,7 +3473,11 @@ async function cmdSync() {
   // hermes-only (or opencode-only) machine still syncs what it has. The opencode
   // config is optional for hermes anyway — it is only used to borrow API keys.
   const haveOc = existsSync(CFG);
-  if (!haveOc && (target === "opencode" || flags.provider)) die(`no ${CFG}\nadd a provider first: provider-sync add <id> <baseURL>`);
+  // a fresh OpenCode 2.x install has no config at all; `--target opencode` is
+  // an explicit request, so it creates one (like `add` does), while a missing
+  // config on an uninstalled machine stays an error
+  if (!haveOc && flags.provider) die(`no ${CFG}\nadd a provider first: provider-sync add <id> <baseURL>`);
+  if (!haveOc && target === "opencode" && !opencodeInstalled()) die(`no ${CFG}\nadd a provider first: provider-sync add <id> <baseURL>`);
   const cfg = haveOc ? loadCfg() : {};
   const auth = loadAuth();
   const state = readState();
