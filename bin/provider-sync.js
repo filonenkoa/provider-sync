@@ -248,6 +248,35 @@ export function storeConfigApiKey(cfg, id, key) {
   }
   return configApiKeyPaths(cfg, id);
 }
+// Create or update an OpenCode provider entry in the shape it already uses (or
+// the requested one for a new id). `models` is a finished models object, not a
+// list; `key` is a raw value (a literal or an {env:VAR} reference) and null
+// means "leave the stored key alone". The entry is assigned before
+// storeConfigApiKey runs, because that helper resolves the shape from the entry.
+export function upsertOpencodeProvider(cfg, { id, name, base, models, key = null }, { shape } = {}) {
+  const { shape: current, entry } = providerShape(cfg, id);
+  const oldProv = entry || {};
+  const resolved = shape || current;
+  const next = resolved === "native"
+    ? {
+        ...oldProv, // preserve any user-added fields (env, canonical, headers, ...)
+        name: name || oldProv.name || id,
+        package: oldProv.package || "@opencode/ai/providers/openai-compatible",
+        settings: { ...(oldProv.settings || {}), baseURL: base },
+        models,
+      }
+    : {
+        ...oldProv, // preserve any user-added provider-level fields
+        name: name || oldProv.name || id,
+        npm: oldProv.npm || "@ai-sdk/openai-compatible",
+        options: { ...(oldProv.options || {}), baseURL: base },
+        models,
+      };
+  if (resolved === "native") { cfg.providers = cfg.providers || {}; cfg.providers[id] = next; }
+  else { cfg.provider = cfg.provider || {}; cfg.provider[id] = next; }
+  if (key !== null) storeConfigApiKey(cfg, id, key);
+  return { shape: resolved, entry: next };
+}
 // `{env:VAR}` in an apiKey is resolved by OpenCode from its own environment at
 // startup; provider-sync probes servers directly, so it must resolve the same
 // reference itself — sending the literal string would fail with 401.
@@ -2551,23 +2580,10 @@ async function cmdAdd(id, url) {
   // secret stays out of a file that people commit
   const keyValue = key ? key : keyEnv ? `{env:${keyEnv}}` : null;
   const keyWhere = keyValue ? configApiKeyPaths(cfg, id) : [];
-  const prov = shape === "native"
-    ? {
-        ...oldProv, // preserve any user-added fields (env, canonical, headers, ...)
-        name: flags.name || oldProv.name || id,
-        package: oldProv.package || "@opencode/ai/providers/openai-compatible",
-        settings: { ...(oldProv.settings || {}), baseURL: base },
-        models: res.models,
-      }
-    : {
-        ...oldProv, // preserve any user-added provider-level fields
-        name: flags.name || oldProv.name || id,
-        npm: oldProv.npm || "@ai-sdk/openai-compatible",
-        options: { ...(oldProv.options || {}), baseURL: base },
-        models: res.models,
-      };
-  if (shape === "native") { cfg.providers = cfg.providers || {}; cfg.providers[id] = prov; }
-  else { cfg.provider = cfg.provider || {}; cfg.provider[id] = prov; }
+  const { entry: prov } = upsertOpencodeProvider(
+    cfg,
+    { id, name: flags.name || oldProv.name || id, base, models: res.models, key: keyValue },
+  );
   console.log(`${id} (${pr.kind}, ${base}): ${Object.keys(prov.models).length} models`);
   for (const a of res.added) console.log(`  + ${a}`);
   for (const a of res.removed) console.log(`  - ${a} (no longer on server)`);
@@ -2638,7 +2654,6 @@ async function cmdAdd(id, url) {
     return;
   }
   if (wantOc) {
-    if (keyValue) storeConfigApiKey(cfg, id, keyValue); // before the write, not after
     saveCfg(cfg);
     if (fresh) console.log(`created ${CFG}`);
     if (!reportValidate(cfg)) process.exitCode = 1;
