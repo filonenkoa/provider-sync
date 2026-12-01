@@ -131,9 +131,27 @@ test("a key-only enrichment is an update without new models", () => {
   assert.deepEqual(p.key, { kind: "literal", value: "K" });
 });
 
+test("a partly keyed target keeps its keys instead of rewriting them", () => {
+  const g = groupSources([src("hermes", "h", base, [m("m1")], { key: { kind: "literal", value: "NEW" } })])[0];
+  const p = planTarget(g, {
+    target: "hermes",
+    existing: { id: "h", models: [{ id: "m1", ctx: null }], hasKey: false, partialKey: true },
+    probe: { status: "ok", models: [m("m1")] },
+    state: emptyState(),
+  });
+  assert.equal(p.key.kind, "none");
+});
+
 test("a provider with no known models is skipped", () => {
   const g = groupSources([src("hermes", "h", base, [])])[0];
   const p = planTarget(g, { target: "opencode", probe: { status: "offline" }, state: emptyState() });
   assert.equal(p.action, "skip");
   assert.equal(p.why, "no models known");
+});
+
+test("dsh refuses a protocol it cannot serve", () => {
+  const g = groupSources([src("dsh", "x", base, [], { api: "mystery-protocol" })])[0];
+  const p = chooseProtocol(g, "dsh");
+  assert.equal(p.ok, false);
+  assert.equal(p.why, "unknown protocol");
 });

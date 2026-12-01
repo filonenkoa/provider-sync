@@ -197,7 +197,7 @@ Provider state is usually spread unevenly: a server registered in OpenCode only,
 - **Full grid.** OpenCode ↔ Hermes ↔ dsh in both directions. Sources are read from every installed harness; `--target` limits which harnesses are **written**. A harness used only as a source is not modified.
 - **`--provider ID` disables mesh** — that run is a check of one OpenCode provider.
 - **Adds and enriches only.** Mesh never removes a provider, a model or a key. Removal stays with the server phase and `remove`; tombstones written by `remove` are read and honoured, so a model the user deleted is not resurrected from another harness's cache.
-- **Models:** for a reachable server, the live listing is the truth (a model the config has and the server dropped is not copied as an addition). When the server is unreachable, the union of the harnesses' cached models is used, minus tombstones. A reachable server reporting **zero** models is a skip, not a fallback to caches. Context, input modalities and release dates are merged per model, preferring dsh, then OpenCode, then Hermes; conflicting context values are reported.
+- **Models:** for a reachable server, the live listing is the truth (a model the config has and the server dropped is not copied as an addition). When the server is unreachable, the union of the harnesses' cached models is used, minus tombstones. A reachable server reporting **zero** models is a skip, not a fallback to caches. Context, input modalities and release dates are merged per model, preferring dsh, then OpenCode, then Hermes.
 - **Keys:** a literal key or an environment reference (`{env:VAR}`, `key_env:`, `apiKeyEnv:`) is copied. Values that live in OpenCode's `auth.json` or database, in `~/.hermes/.env`, or in `~/.dsh/.credentials.yaml` are used **only to probe the server** and are never written to another harness; a provider added that way gets no key (or `dummy` where the protocol requires one). An existing key in the target is never overwritten.
 - **Ids:** a new target entry takes the source provider's id when it is usable and not already taken by a different server, otherwise `host-port` with a numeric suffix (`127-0-0-1-8080`, then `-2`, …). Aliases — the same base URL under different ids — are one provider, not duplicates.
 - **Protocols:** OpenCode and Hermes speak OpenAI-compatible only, so a dsh route using Anthropic or Gemini is skipped there with `skipped — non-OpenAI protocol`; dsh can receive any of its protocols but only when exactly one applies (ambiguity is a skip). An OpenCode package that does not map to a known protocol is skipped too.
@@ -354,7 +354,7 @@ Every line says which file, what changed, and — when something was skipped —
 ## Development
 
 ```sh
-npm test        # 375 tests, no network access beyond localhost fixtures
+npm test        # 383 tests, no network access beyond localhost fixtures
 ```
 
 Pure ESM, zero dependencies, tests run in-process and through the real CLI with a temporary `$HOME`. CI covers Node 18 and 22 on Linux, macOS and Windows.

@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
@@ -519,4 +519,119 @@ test("an installed 2.x OpenCode with no config gets a native one", async () => {
   assert.ok(cfg.providers.hm);
   assert.equal(cfg.provider, undefined);
   assert.match(JSON.stringify(cfg.providers.hm.models["h-1"]), /releaseDate/);
+});
+
+test("a new group never takes an id already used by another dsh provider", async () => {
+  const other = "http://127.0.0.1:1/v1";
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_EMPTY,
+    ".hermes/config.yaml": hermesWith(url),
+    ".dsh/profiles/web/cordis.patch.yml": `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      hm:
+        api: openai-completions
+        baseURL: ${other}
+        models:
+          - id: keep-1
+`,
+  });
+  await sync(home, ["--apply", "--target", "dsh"]);
+  const y = read(home, ".dsh/profiles/web/cordis.patch.yml");
+  // the unrelated provider keeps its URL and models
+  assert.match(y, new RegExp(`baseURL: ${other.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.match(y, /- id: keep-1/);
+  // the Hermes provider landed under a host-port id instead
+  assert.match(y, /127-0-0-1-\d+:/);
+});
+
+test("a flow-style Hermes entry is still a source for other harnesses", async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_EMPTY,
+    ".hermes/config.yaml": `custom_providers:\n  - {name: flowp, base_url: ${url}, api_key: K1, models: {}}\n`,
+  });
+  await sync(home, ["--apply", "--target", "opencode"]);
+  const cfg = JSON.parse(read(home, ".config/opencode/opencode.jsonc"));
+  assert.ok(cfg.provider.flowp, "a readable flow-style entry must still be a source");
+  assert.deepEqual(Object.keys(cfg.provider.flowp.models).sort(), ["h-1", "h-2"]);
+});
+
+test("an existing target does not gain cached models while the server is reachable", async () => {
+  const hermes = `providers:
+  oc:
+    api: ${ocUrl}
+    models:
+      oc-1:
+        context_length: 4096
+      oc-gone:
+        context_length: 2048
+`;
+  const cfg = { provider: { oc: { name: "OC", npm: "@ai-sdk/openai-compatible", options: { baseURL: ocUrl }, models: { "oc-1": { name: "oc-1", limit: { context: 4096, output: 1024 } } } } } };
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify(cfg, null, 2), ".hermes/config.yaml": hermes });
+  await sync(home, ["--apply", "--target", "opencode"]);
+  const after = JSON.parse(read(home, ".config/opencode/opencode.jsonc"));
+  assert.equal(after.provider.oc.models["oc-gone"], undefined, "a live server must not be overruled by a cache union");
+});
+
+test("a key in one Hermes copy is not replaced because another copy lacks one", async () => {
+  const hermes = `providers:
+  oc:
+    name: A
+    api: ${ocUrl}
+    api_key: LOCAL
+    models: {}
+custom_providers:
+  - name: oc-two
+    base_url: ${ocUrl}
+    models: {}
+`;
+  const home = homeWith({ ".config/opencode/opencode.jsonc": OC_WITH(ocUrl, "K1"), ".hermes/config.yaml": hermes });
+  await sync(home, ["--apply", "--target", "hermes"]);
+  const y = read(home, ".hermes/config.yaml");
+  assert.match(y, /api_key: LOCAL/);
+  assert.doesNotMatch(y, /api_key: K1/);
+});
+
+test("a failed target write is isolated and fails the run", { skip: process.platform === "win32" }, async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_EMPTY,
+    // Hermes is the source; OpenCode and dsh both receive it
+    ".hermes/config.yaml": hermesWith(url),
+    ".dsh/profiles/web/cordis.patch.yml": `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers: {}
+`,
+  });
+  chmodSync(path.join(home, ".config/opencode"), 0o555);
+  let code = 0, out = "";
+  try { out = await sync(home, ["--apply", "--target", "all"]); }
+  catch (e) { code = e.code; out = flat(String(e.stdout ?? "") + String(e.stderr ?? "")); }
+  finally { chmodSync(path.join(home, ".config/opencode"), 0o755); }
+  assert.equal(code, 1, "a failed write must not exit 0");
+  assert.match(out, /opencode .*FAILED/);
+  // the other targets still ran
+  assert.match(read(home, ".hermes/config.yaml"), /hm/);
+  assert.match(read(home, ".dsh/profiles/web/cordis.patch.yml"), /hm/);
+});
+
+test("a disabled OpenCode provider still feeds the other harnesses", async () => {
+  const cfg = {
+    provider: { oc: { name: "OC", npm: "@ai-sdk/openai-compatible", options: { baseURL: ocUrl, apiKey: "K1" }, models: { "oc-1": { name: "oc-1", limit: { context: 4096, output: 1024 } } } } },
+    disabled_providers: ["oc"],
+  };
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": JSON.stringify(cfg, null, 2),
+    ".hermes/config.yaml": "custom_providers:\n",
+    ".dsh/profiles/web/cordis.patch.yml": `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers: {}
+`,
+  });
+  await sync(home, ["--apply", "--target", "hermes"]);
+  assert.match(read(home, ".hermes/config.yaml"), /oc-2/);
+  await sync(home, ["--apply", "--target", "dsh"]);
+  assert.match(read(home, ".dsh/profiles/web/cordis.patch.yml"), /oc-2/);
 });
