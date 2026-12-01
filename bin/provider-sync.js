@@ -624,9 +624,10 @@ Commands:
         all       all three (default)
       Harnesses are independent — a target whose config file is missing is
       reported as "not found — skipped" and the other ones still run, so
-      hermes-only, opencode-only and dsh-only machines work. Asking for a
-      target explicitly (--target opencode / --provider ID) without an
-      OpenCode config is still an error.
+      hermes-only, opencode-only and dsh-only machines work. --provider ID
+      still needs an existing OpenCode config; --target opencode creates one
+      when the mesh phase has a provider to write (like "add" does), even on a
+      machine where OpenCode is not installed.
       Options: --provider ID (opencode target only; asks for an unknown or
       disabled provider are refused, not silently empty), --profile NAME
       (dsh target: which profile patch to edit — default web, else the only
@@ -634,6 +635,14 @@ Commands:
       --key K (used for this run only — never stored), --dry-run (report
       only; --dry-run always wins over --apply). Providers in the 2.x
       \`providers\` shape are checked and updated in place.
+
+      After the server phase, sync also meshes the harnesses: a provider or
+      model known to any of OpenCode, Hermes and dsh is added to the others.
+      Without --apply it is only reported. --provider disables mesh; --target
+      limits which harnesses are written. Secrets from auth.json, the OpenCode
+      database and the dsh credential store are never copied — literal keys
+      and {env:VAR}/apiKeyEnv/key_env references are. Mesh only adds and
+      enriches; it never removes a provider, a model or a key.
 
   provider-sync set-ctx <provider>
       Interactively re-ask the context window for every model whose server

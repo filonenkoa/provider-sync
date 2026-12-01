@@ -83,7 +83,7 @@ Offline or auth-failing servers are reported and skipped; the rest of the run is
 | --- | --- |
 | `list` | Providers per harness: id/name, model count, base URL, key status. Read-only. |
 | `add <id> <baseURL>` | Register or update a provider in every **installed** harness. |
-| `sync` | Report (or, with `--apply`, write) the drift between servers and config. |
+| `sync` | Report (or, with `--apply`, write) the drift between servers and config, then mesh providers and models missing from the other harnesses. |
 | `remove <id> [--model M]…` | Remove a provider or single models from every harness; removed models are tombstoned so `sync` does not re-add them. Without `--apply` nothing is written. |
 | `restore <id> [--model M]…` | Lift tombstones written by `remove`, so the next `sync --apply` re-adds the models the server still reports. |
 | `migrate --target opencode` | Convert legacy `provider.<id>` entries into OpenCode 2.x's native `providers.<id>` shape. |
@@ -115,7 +115,7 @@ Registers or updates one provider everywhere. Upsert: models missing on the serv
 | `--no-hermes` | Shortcut for `--target opencode`. |
 | `--dry-run` | Report the plan, create no API key, write nothing. |
 
-A harness that is not installed is **skipped, not created**: a machine with no OpenCode traces grows no `~/.config/opencode`, and a machine without Hermes or dsh grows neither. An OpenCode that *is* installed but has no config file — a fresh 2.x install running on its built-in models — counts as installed, so `add` creates the config. `--target opencode` creates it even where OpenCode is absent; `--target dsh` writes a profile-agnostic `~/.dsh/settings.yaml` when there is no dsh home yet.
+A harness that is not installed is **skipped, not created**: a machine with no OpenCode traces grows no `~/.config/opencode`, and a machine without Hermes or dsh grows neither. An OpenCode that *is* installed but has no config file — a fresh 2.x install running on its built-in models — counts as installed, so `add` creates the config. `--target opencode` creates it even where OpenCode is absent; `--target dsh` writes a profile-agnostic `~/.dsh/settings.yaml` when there is no dsh home yet. The mesh phase of `sync` uses the same rule: when it brings a provider from another harness to an installed OpenCode that has no config, it creates one in the matching shape (native `providers` on 2.x, legacy `provider` on 1.x).
 
 ### `provider-sync sync [--apply] [--target …] [--provider ID] [--profile NAME]`
 
@@ -130,6 +130,8 @@ A harness that is not installed is **skipped, not created**: a machine with no O
 | `--dry-run` | Report only. It wins over `--apply` on the same line. |
 
 Release dates are backfilled when a managed model has none, and refreshed after 90 days. A date-only change is reported and written by `--apply` like any other drift.
+
+After the server phase, `sync` runs the **mesh** described below: it adds providers and models that another harness already knows. It is reported without `--apply`, and `--provider ID` turns it off.
 
 ### `provider-sync set-ctx <provider> [--output N] [--key K] [--dry-run]`
 
@@ -186,6 +188,31 @@ It refuses — and changes nothing — when the copy is not a git checkout (for 
 A flag that parses but means nothing for the command it sits on is an error, not a silent no-op: `sync --no-hermes` (suggests `--target opencode`), `list --key`, `add --apply`, `set-ctx --target`. So are typos (`--targe=hermes`), a value on a boolean flag (`--apply=false`) and a wrong number of positional arguments. `--help`/`-h` and `--version`/`-v` work on any command.
 
 Release notes: [CHANGELOG.md](CHANGELOG.md). The full reference lives in `provider-sync help`.
+
+## Cross-harness mesh
+
+Provider state is usually spread unevenly: a server registered in OpenCode only, a Hermes entry never added to dsh, a dsh route missing from OpenCode. The mesh phase of `sync` copies what one harness knows into the others, so the three agree without a second command.
+
+- **Always inside `sync`.** The server phase runs first and stays authoritative for servers it can reach; the mesh runs after it. Without `--apply` the mesh only reports its plan (`mesh: 2 change(s) pending — re-run with --apply to write`).
+- **Full grid.** OpenCode ↔ Hermes ↔ dsh in both directions. Sources are read from every installed harness; `--target` limits which harnesses are **written**. A harness used only as a source is not modified.
+- **`--provider ID` disables mesh** — that run is a check of one OpenCode provider.
+- **Adds and enriches only.** Mesh never removes a provider, a model or a key. Removal stays with the server phase and `remove`; tombstones written by `remove` are read and honoured, so a model the user deleted is not resurrected from another harness's cache.
+- **Models:** for a reachable server, the live listing is the truth (a model the config has and the server dropped is not copied as an addition). When the server is unreachable, the union of the harnesses' cached models is used, minus tombstones. A reachable server reporting **zero** models is a skip, not a fallback to caches. Context, input modalities and release dates are merged per model, preferring dsh, then OpenCode, then Hermes; conflicting context values are reported.
+- **Keys:** a literal key or an environment reference (`{env:VAR}`, `key_env:`, `apiKeyEnv:`) is copied. Values that live in OpenCode's `auth.json` or database, in `~/.hermes/.env`, or in `~/.dsh/.credentials.yaml` are used **only to probe the server** and are never written to another harness; a provider added that way gets no key (or `dummy` where the protocol requires one). An existing key in the target is never overwritten.
+- **Ids:** a new target entry takes the source provider's id when it is usable and not already taken by a different server, otherwise `host-port` with a numeric suffix (`127-0-0-1-8080`, then `-2`, …). Aliases — the same base URL under different ids — are one provider, not duplicates.
+- **Protocols:** OpenCode and Hermes speak OpenAI-compatible only, so a dsh route using Anthropic or Gemini is skipped there with `skipped — non-OpenAI protocol`; dsh can receive any of its protocols but only when exactly one applies (ambiguity is a skip). An OpenCode package that does not map to a known protocol is skipped too.
+- **Disabled state is respected:** an OpenCode provider listed in `disabled_providers` is never written (it stays a source), and a Hermes entry with `enabled: false` is not a source; a target entry that is disabled or flow-style is not rewritten or duplicated.
+
+Example report:
+
+```
+mesh:
+  opencode + hm (from hermes, 2 models, key copied)
+  dsh ~ oc: +oc-2 (from opencode)
+  hermes 127-0-0-1-8080: skipped — exists in a flow-style entry, cannot rewrite
+```
+
+Known limits: a flow-style Hermes entry can be read but not rewritten; the offline union can briefly show a model the server no longer serves (until the next reachable `sync`); and mesh never deletes, so a stale provider left behind by hand stays until `remove` is used.
 
 ## How it works
 
@@ -327,7 +354,7 @@ Every line says which file, what changed, and — when something was skipped —
 ## Development
 
 ```sh
-npm test        # 330 tests, no network access beyond localhost fixtures
+npm test        # 375 tests, no network access beyond localhost fixtures
 ```
 
 Pure ESM, zero dependencies, tests run in-process and through the real CLI with a temporary `$HOME`. CI covers Node 18 and 22 on Linux, macOS and Windows.

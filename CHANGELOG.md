@@ -2,6 +2,50 @@
 
 Format: [semver](https://semver.org). Dates are ISO.
 
+## 1.4.0 — 2026-12-01
+
+### Added
+- **Cross-harness mesh in `sync`.** Provider state no longer has to be entered
+  once per harness: after the server phase, `sync` copies providers and models
+  that any of OpenCode, Hermes and dsh already knows into the others. It runs on
+  every `sync --apply` (no new command), reports its plan without `--apply`,
+  reads sources from every installed harness and writes only the `--target`
+  ones. `--provider ID` disables it.
+- **Catalog joined by base URL.** Aliases — the same server registered in
+  several harnesses under different ids — are one provider, not duplicates.
+  A new entry keeps the source id when it is usable and free and otherwise gets
+  a sanitized `host-port` id (`127-0-0-1-8080`, then `-2`, …).
+- **Server truth, cache fallback.** A reachable server decides which models are
+  added; a reachable server reporting zero models is a skip, not a cache
+  resurrection. An unreachable one falls back to the union of the harnesses'
+  cached models, minus `remove` tombstones. Context and input modalities merge
+  per model (dsh → OpenCode → Hermes), release dates come from OpenCode.
+- **Keys: literals and references only.** A literal key or an environment
+  reference (`{env:VAR}`, `key_env:`, `apiKeyEnv:`) is copied to the target.
+  Values in OpenCode's `auth.json`/database, `~/.hermes/.env` and
+  `~/.dsh/.credentials.yaml` are used only to probe and are never written; an
+  existing target key is never overwritten. A provider first seen through such
+  a store gets no key (`dummy` only where the protocol requires one).
+- **Protocol and policy skips.** OpenCode and Hermes only accept
+  OpenAI-compatible sources (`non-OpenAI protocol`, `sources disagree on
+  protocol`, `unknown OpenCode package`); dsh takes its own protocols only when
+  exactly one applies. OpenCode `disabled_providers` is never written, a
+  disabled Hermes entry is not a source, and a flow-style or disabled Hermes
+  target entry is not duplicated or rewritten.
+- **Fresh OpenCode.** An installed OpenCode with no config (2.x on built-in
+  models) gets one created by mesh — native `providers` on 2.x, legacy
+  `provider` on 1.x. Because the mesh phase needs a destination, `sync
+  --target opencode` no longer fails with "add a provider first" on such an
+  install; with nothing to mesh it still creates nothing.
+
+### Limitations
+- Mesh only adds and enriches: it never removes a provider, model or key, and
+  never writes tombstones, so cross-harness deletion still goes through
+  `remove`.
+- The offline union can briefly show a model the server no longer serves until
+  the next reachable `sync`.
+- A flow-style Hermes entry can be read but not rewritten.
+
 ## 1.3.2 — 2026-11-25
 
 ### Fixed
