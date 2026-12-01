@@ -2255,9 +2255,26 @@ async function runMesh({ apply, target, auth, state, out }) {
       if (u) ocTaken.set(id, u);
     }
   const wanted = [];
+  // a provider the user disabled in OpenCode is never written there, even when
+  // another harness knows it — but it stays a source for Hermes and dsh
+  const ocDisabled = new Set(Array.isArray(ocCfg.disabled_providers) ? ocCfg.disabled_providers.filter((v) => typeof v === "string") : []);
+  const ocDisabledUrls = new Set();
+  if (haveOc && ocDisabled.size)
+    for (const id of providerIds(ocCfg)) {
+      if (!ocDisabled.has(id)) continue;
+      const { shape, entry } = providerShape(ocCfg, id);
+      const u = entryBaseURL(shape, entry);
+      if (u) ocDisabledUrls.add(normUrl(u));
+    }
   for (const g of groups) {
-    if (selected.includes("opencode") && haveOc)
-      wanted.push({ g, target: "opencode", existing: opencodeMeshExisting(g, ocCfg, auth), skipWhy: null });
+    if (selected.includes("opencode") && haveOc) {
+      const existing = opencodeMeshExisting(g, ocCfg, auth);
+      const id = chooseProviderId(g, { existingId: existing?.id || null, taken: ocTaken }).id;
+      const disabled = ocDisabled.has(id) || (existing && ocDisabled.has(existing.id))
+        || ocDisabledUrls.has(g.normKey)
+        || g.sources.some((s) => s.target === "opencode" && ocDisabled.has(s.id));
+      wanted.push({ g, target: "opencode", existing, skipWhy: disabled ? "disabled in OpenCode" : null });
+    }
     if (selected.includes("hermes") && hermesText != null) {
       const e = hermesMeshExisting(g, hermesText, ocCfg, auth);
       wanted.push({ g, target: "hermes", existing: e && !e.skipWhy ? e : null, skipWhy: e?.skipWhy || null });
