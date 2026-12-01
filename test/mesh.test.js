@@ -635,3 +635,45 @@ test("a disabled OpenCode provider still feeds the other harnesses", async () =>
   await sync(home, ["--apply", "--target", "dsh"]);
   assert.match(read(home, ".dsh/profiles/web/cordis.patch.yml"), /oc-2/);
 });
+
+test("a dsh id without a base URL is not repointed either", async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_EMPTY,
+    ".hermes/config.yaml": hermesWith(url),
+    ".dsh/profiles/web/cordis.patch.yml": `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      hm:
+        api: openai-completions
+        models:
+          - id: keep-1
+`,
+  });
+  await sync(home, ["--apply", "--target", "dsh"]);
+  const y = read(home, ".dsh/profiles/web/cordis.patch.yml");
+  assert.match(y, /- id: keep-1/, "the incomplete entry keeps its models");
+  assert.match(y, /127-0-0-1-\d+:/, "the new provider takes a host-port id instead");
+});
+
+test("a context conflict between harnesses is reported when mesh merges", async () => {
+  const cfg = { provider: { oc: { name: "OC", npm: "@ai-sdk/openai-compatible", options: { baseURL: ocUrl }, models: { "oc-1": { name: "oc-1", limit: { context: 4096, output: 1024 } } } } } };
+  const hermes = `providers:
+  oc:
+    api: ${ocUrl}
+    models:
+      oc-1:
+        context_length: 8192
+`;
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": JSON.stringify(cfg, null, 2),
+    ".hermes/config.yaml": hermes,
+    ".dsh/profiles/web/cordis.patch.yml": `- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers: {}
+`,
+  });
+  const out = await sync(home, ["--apply", "--target", "dsh"]);
+  assert.match(out, /context differs across harnesses/);
+});

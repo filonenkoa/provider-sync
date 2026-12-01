@@ -1849,10 +1849,13 @@ export function dshUpsert({ id, name, base, api: apiFlag, keyRaw, keyFlag, keyEn
   else if (!pid) {
     pid = id;
     // mesh picks ids against a per-target taken map, so this is a last guard:
-    // repointing a route another server owns would silently replace it
+    // no entry matched the base URL, so anything already under this id belongs
+    // to another server (or is incomplete) and must not be repointed
     const clash = providers[pid];
-    if (refuseIdClash && clash && typeof clash === "object" && clash.baseURL && normUrl(clash.baseURL) !== nb)
-      return { status: "refused", why: `"${pid}" already belongs to ${clash.baseURL} — refusing to repoint it`, file: st.file };
+    if (refuseIdClash && clash !== undefined) {
+      const owner = clash && typeof clash === "object" && clash.baseURL ? ` (${clash.baseURL})` : "";
+      return { status: "refused", why: `"${pid}" is already in use${owner} — refusing to repoint it`, file: st.file };
+    }
   }
   const old = providers[pid] && typeof providers[pid] === "object" ? providers[pid] : {};
   const existed = !!providers[pid];
@@ -2297,8 +2300,10 @@ async function runMesh({ apply, target, auth, state, out }) {
   const dshTaken = new Map();
   if (dshSt)
     try {
+      // an incomplete entry (no base URL) still owns its id: dsh matches by id
+      // when no URL matches, so taking that id would rewrite its models
       for (const [pid, p] of Object.entries(dshProvidersOf(dshSt)))
-        if (p && typeof p === "object" && !Array.isArray(p) && p.baseURL) dshTaken.set(pid, p.baseURL);
+        dshTaken.set(pid, p && typeof p === "object" && !Array.isArray(p) && p.baseURL ? p.baseURL : null);
     } catch {}
   const wanted = [];
   // a provider the user disabled in OpenCode is never written there, even when
@@ -2438,6 +2443,7 @@ async function runMesh({ apply, target, auth, state, out }) {
     }
   }
   // report after the writes, so an applied run only claims what actually landed
+  const reportedNotes = new Set();
   for (const entry of plans) {
     const { g, target: t, plan, probe } = entry;
     if (plan.action === "skip") { report.push(`${t} ${plan.id || g.displayName}: skipped — ${plan.why}`); continue; }
@@ -2457,6 +2463,9 @@ async function runMesh({ apply, target, auth, state, out }) {
       report.push(`${t} ~ ${plan.id}: ${plan.added.map((m) => "+" + m.id).join(", ")} (from ${origin})${offline}`);
     else if (plan.action === "key")
       report.push(`${t} ~ ${plan.id}: ${meshKeyLabel(plan.key)}${offline}`);
+    // a merged ctx that differed between harnesses is worth saying once
+    for (const note of plan.ctxNotes || [])
+      if (!reportedNotes.has(note)) { reportedNotes.add(note); report.push(`note: ${note}`); }
   }
   let summary = "";
   if (pending.length) {
