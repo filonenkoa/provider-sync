@@ -2,6 +2,19 @@
 
 Format: [semver](https://semver.org). Dates are ISO.
 
+## 1.4.1 — 2026-12-04
+
+### Fixed
+- **`sync` repoints a Hermes `default_model:` the server no longer lists.** The
+  model catalog was reconciled, but an entry's `default_model:` (or the legacy
+  `model:`) kept naming the model the server had dropped — so Hermes still asked
+  for a model that cannot be served while `sync` reported `in sync`. The run now
+  reports `~ default_model <old> -> <new> (no longer on server)` and, with
+  `--apply`, points it at the first model the server reports. A default the
+  server still lists is kept even when it is not first; one hidden only by
+  `remove` is never repointed; a value naming several models is reported and left
+  as written.
+
 ## 1.4.0 — 2026-12-01
 
 ### Added

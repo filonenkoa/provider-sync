@@ -278,6 +278,8 @@ After every write the config is checked against [OpenCode's own schema](https://
 
 Only `context_length` is written per model — it is the only per-model field Hermes reads from config — and the file's own spelling and shape are preserved: a mapping stays a mapping, and a list stays a list (`- id: …` plus `context_length`). The top-level `model:` block is never touched.
 
+**A stale `default_model:` is repointed.** When the server no longer lists the model an entry's `default_model:` (or legacy `model:`) names, `sync` reports `~ default_model <old> -> <new> (no longer on server)` and, with `--apply`, repoints it at the first model the server reports — otherwise the catalog is right and Hermes still asks for a model that cannot be served. A default the server still lists is kept even when it is not the first model; one hidden only by `remove` (still on the server) is never repointed, and a value naming several models is reported and left as written.
+
 An entry written in **flow style** (`- {name: x, base_url: y}`, or a one-line entry in the mapping) is listed but never rewritten: the surgical edits work on indented lines and cannot patch inside braces, so `sync` and `add` skip it and say so. The same holds for a comment inside an entry and for other shapes provider-sync cannot rewrite without guessing — each is reported as `skipped — <reason>`. `remove --model` follows the same rule: it reports the flow-style entry as skipped and records no tombstone, because hiding a model that is still visible in the file would be a false success. `add` does not append into a `providers:` mapping that still contains an entry it could not parse — it might duplicate a provider it cannot see — so it uses the legacy list when that one is clean, and otherwise refuses with the reason.
 
 ### DeepSeek Harness (`dsh`)
@@ -354,7 +356,7 @@ Every line says which file, what changed, and — when something was skipped —
 ## Development
 
 ```sh
-npm test        # 385 tests, no network access beyond localhost fixtures
+npm test        # 390 tests, no network access beyond localhost fixtures
 ```
 
 Pure ESM, zero dependencies, tests run in-process and through the real CLI with a temporary `$HOME`. CI covers Node 18 and 22 on Linux, macOS and Windows.

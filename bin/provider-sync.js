@@ -1490,22 +1490,38 @@ async function syncHermes({ apply, ocCfg, ocAuth }) {
     const added = live.filter((m) => !curIds.has(m.id));
     const removed = e.models.filter((m) => !liveIds.has(m.id));
     const ctxCh = live.filter((m) => { const c = curIds.get(m.id); return c && m.ctx != null && c.ctx !== m.ctx; });
+    // a default naming a model the server no longer lists leaves Hermes pointing
+    // at a model that cannot be served — the catalog alone is not enough. Every
+    // id the server reported counts as "still there", so a model merely hidden
+    // by `remove` is never repointed behind the user's back.
+    const rawIds = new Set(r.server.map((m) => m.id));
+    const defField = e.modelField || (e.section === "providers" ? "default_model" : "model");
+    let defCh = null, defOdd = null;
+    if (e.model && !rawIds.has(e.model)) {
+      if (e.model.includes(",")) defOdd = e.model; // several ids: not ours to guess
+      else if (live.length) defCh = { field: defField, from: e.model, to: live[0].id };
+    }
     console.log(`  ${tag(e)} (${r.kind}, ${e.base_url}): ${live.length} on server, ${e.models.length} in config`);
     if (visible.hidden.length) console.log(`    note: ${visible.hidden.length} model(s) hidden by provider-sync remove`);
+    if (defOdd) console.log(`    note: ${defField} "${defOdd}" is not one model — left as written`);
     for (const a of added) console.log(`    + ${a.id}`);
     for (const a of removed) console.log(`    - ${a.id} (no longer on server)`);
     for (const c of ctxCh) console.log(`    ~ ctx ${c.id}: ${curIds.get(c.id).ctx} -> ${c.ctx}`);
-    if (!added.length && !removed.length && !ctxCh.length) { console.log("    in sync"); continue; }
+    if (defCh) console.log(`    ~ ${defCh.field} ${defCh.from} -> ${defCh.to} (no longer on server)`);
+    if (!added.length && !removed.length && !ctxCh.length && !defCh) { console.log("    in sync"); continue; }
     for (const m of e.models.filter((m) => m.extra))
       console.log(`    note: ${m.id} has fields other than context_length — they will be dropped on --apply`);
-    changes += added.length + removed.length + ctxCh.length;
-    edits.push({ e, live });
+    changes += added.length + removed.length + ctxCh.length + (defCh ? 1 : 0);
+    edits.push({ e, live, def: defCh });
   }
   if (!edits.length) return { status: "in-sync", n: entries.length };
   if (!apply) { console.log(`  ${changes} change(s) pending — re-run with --apply to write`); return { status: "pending", changes }; }
   // apply bottom-up so earlier line indices stay valid
   const lines = h.lines.slice();
-  for (const ed of edits.sort((a, b) => b.e.idx - a.e.idx)) hermesSetModels(lines, ed.e, ed.live);
+  for (const ed of edits.sort((a, b) => b.e.idx - a.e.idx)) {
+    hermesSetModels(lines, ed.e, ed.live);
+    if (ed.def) hermesSetField(lines, ed.e, ed.def.field, ed.def.to);
+  }
   const bak = writeHermesCfg(lines, h.eol, {
     entries: entries.length,
     allowErrors: broken.map((d) => d.section),

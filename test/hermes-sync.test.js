@@ -389,3 +389,138 @@ custom_providers:
   assert.match(cfg, /^ {2}mm:\n {4}name: mm\n {4}api: /m);
   assert.doesNotMatch(cfg, /^- name: mm$/m, "the legacy list is not grown");
 });
+
+// a provider whose server dropped the model named by default_model: the
+// catalog sync alone would leave the entry pointing at a model Hermes can no
+// longer serve, and `sync` would keep reporting "in sync"
+test("sync repoints a mapping default_model that is no longer on the server", async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_CFG("p1", "SECRET"),
+    ".hermes/config.yaml": `providers:
+  h1:
+    name: H
+    api: ${url}
+    api_key: SECRET
+    default_model: gone
+    models:
+      - id: m1
+        context_length: 4096
+`,
+  });
+  const report = flat(await runCliAsyncP(home, ["sync", "--target", "hermes"]));
+  assert.match(report, /~ default_model gone -> m1 \(no longer on server\)/);
+  assert.match(report, /1 change\(s\) pending/);
+  const out = flat(await runCliAsyncP(home, ["sync", "--target", "hermes", "--apply"]));
+  assert.match(out, /APPLIED 1 change\(s\)/);
+  const cfg = readFileSync(inHome(home, ".hermes/config.yaml"), "utf8");
+  assert.match(cfg, / {4}default_model: m1\n/);
+  assert.doesNotMatch(cfg, /gone/);
+  assert.match(flat(await runCliAsyncP(home, ["sync", "--target", "hermes"])), /in sync/);
+});
+
+test("sync repoints a legacy custom_providers model: that is no longer on the server", async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_CFG("p1", "SECRET"),
+    ".hermes/config.yaml": `custom_providers:
+  - name: H
+    base_url: ${url}
+    api_key: SECRET
+    model: gone
+    models:
+      m1:
+        context_length: 4096
+`,
+  });
+  const report = flat(await runCliAsyncP(home, ["sync", "--target", "hermes"]));
+  assert.match(report, /~ model gone -> m1 \(no longer on server\)/);
+  const out = flat(await runCliAsyncP(home, ["sync", "--target", "hermes", "--apply"]));
+  assert.match(out, /APPLIED 1 change\(s\)/);
+  const cfg = readFileSync(inHome(home, ".hermes/config.yaml"), "utf8");
+  assert.match(cfg, / {4}model: m1\n/);
+  assert.doesNotMatch(cfg, /gone/);
+});
+
+// `remove` tombstones a model that is still on the server: the default may keep
+// naming it — the server has not dropped it, only the user did
+test("sync does not repoint a default_model that remove only hid", async () => {
+  const second = http.createServer((q, s) => {
+    if (q.url === "/v1/models") {
+      s.setHeader("content-type", "application/json");
+      s.end(JSON.stringify({ data: [{ id: "m1", context_length: 4096 }, { id: "m2", context_length: 8192 }] }));
+    } else { s.statusCode = 404; s.end("{}"); }
+  });
+  await new Promise((r) => second.listen(0, "127.0.0.1", r));
+  const otherUrl = `http://127.0.0.1:${second.address().port}/v1`;
+  try {
+    const home = homeWith({ ".hermes/config.yaml": `providers:
+  h1:
+    name: H
+    api: ${otherUrl}
+    api_key: dummy
+    default_model: m2
+    models:
+      - id: m1
+        context_length: 4096
+      - id: m2
+        context_length: 8192
+` });
+    flat(runCli(home, ["remove", "h1", "--model", "m2", "--apply", "--force", "--target", "hermes"]));
+    const report = flat(await runCliAsyncP(home, ["sync", "--target", "hermes"]));
+    assert.match(report, /1 model\(s\) hidden by provider-sync remove/);
+    assert.doesNotMatch(report, /default_model m2 ->/);
+    assert.match(report, /in sync/);
+    assert.match(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), / {4}default_model: m2\n/);
+  } finally { second.close(); }
+});
+
+// a default naming more than one model is not ours to guess: report and leave
+test("sync reports a default_model naming several models and leaves it", async () => {
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": OC_CFG("p1", "SECRET"),
+    ".hermes/config.yaml": `providers:
+  h1:
+    name: H
+    api: ${url}
+    api_key: SECRET
+    default_model: m1,m2
+    models:
+      - m1
+`,
+  });
+  const report = flat(await runCliAsyncP(home, ["sync", "--target", "hermes"]));
+  assert.match(report, /note: default_model "m1,m2" is not one model — left as written/);
+  assert.doesNotMatch(report, /default_model m1,m2 ->/);
+  assert.match(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), / {4}default_model: m1,m2\n/);
+});
+
+test("sync keeps a default_model the server still lists, even when it is not first", async () => {
+  const second = http.createServer((q, s) => {
+    if (q.url === "/v1/models") {
+      s.setHeader("content-type", "application/json");
+      s.end(JSON.stringify({ data: [{ id: "m1", context_length: 4096 }, { id: "m2", context_length: 8192 }] }));
+    } else { s.statusCode = 404; s.end("{}"); }
+  });
+  await new Promise((r) => second.listen(0, "127.0.0.1", r));
+  const otherUrl = `http://127.0.0.1:${second.address().port}/v1`;
+  try {
+    const home = homeWith({
+      ".hermes/config.yaml": `providers:
+  h1:
+    name: H
+    api: ${otherUrl}
+    api_key: dummy
+    default_model: m2
+    models:
+      - id: m1
+        context_length: 4096
+      - id: m2
+        context_length: 8192
+`,
+    });
+    const report = flat(await runCliAsyncP(home, ["sync", "--target", "hermes"]));
+    assert.match(report, /in sync/);
+    assert.doesNotMatch(report, /default_model/);
+    const cfg = readFileSync(inHome(home, ".hermes/config.yaml"), "utf8");
+    assert.match(cfg, / {4}default_model: m2\n/);
+  } finally { second.close(); }
+});
