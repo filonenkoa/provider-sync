@@ -2,6 +2,19 @@
 
 Format: [semver](https://semver.org). Dates are ISO.
 
+## 1.4.2 — 2026-12-10
+
+### Fixed
+- `add` uses the named OpenCode or dsh account when several routes share a URL.
+  Keys read from private stores are used only for discovery.
+- `sync` keeps cached models when a server returns an incomplete listing.
+  Mesh imports preserve built-in OpenCode provider IDs and local model aliases.
+- Hermes catalog updates preserve the file's supported YAML layout and model
+  context. `remove` checks fallback references; `restore` uses the effective
+  route in the selected harnesses.
+- Concurrent writers sharing a config or state file are serialized. A failed
+  `remove` rolls back earlier writes, including dsh credential-store permissions.
+
 ## 1.4.1 — 2026-12-04
 
 ### Fixed
