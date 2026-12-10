@@ -438,8 +438,13 @@ test("add: a comment inside the providers block is refused, not dropped", async 
       models: []
 `;
   const home = homeWith({ ".dsh/settings.yaml": doc });
-  const out = await add(home, ["--key", "K1", "--target", "dsh"]);
-  assert.match(out, /dsh \S* skipped — settings\.yaml: the llm-pi-ai provider block: line 3: a comment/);
+  for (const extra of [[], ["--dry-run"]]) {
+    await assert.rejects(() => add(home, ["--key", "K1", "--target", "dsh", ...extra]), (err) => {
+      assert.equal(err.code, 1);
+      assert.match(flat(err.stdout), /dsh \S* skipped — settings\.yaml: the llm-pi-ai provider block: line 3: a comment/);
+      return true;
+    });
+  }
   assert.equal(read(home, ".dsh/settings.yaml"), doc, "the file is byte-identical");
 });
 
@@ -484,12 +489,17 @@ const geminiServer = (models) => http.createServer((q, s) => {
 });
 const listen = (srv) => new Promise((r) => srv.listen(0, "127.0.0.1", r));
 
-test("add --target all detects an Anthropic endpoint and writes the dsh route", async () => {
-  const home = homeWith({ [WEB]: "# h\n[]\n" });
+test("add --target all detects an Anthropic-only endpoint and writes just the dsh route", async () => {
+  const oc = ".config/opencode/opencode.jsonc", hermes = ".hermes/config.yaml";
+  const home = homeWith({ [WEB]: "# h\n[]\n", [oc]: "{}", [hermes]: "providers:\n" });
   const out = flat(await runCliAsyncP(home, ["add", "anth", anthUrl, "--key", "sk-ant", "--target", "all"]));
   assert.match(out, /note: the server answers the Anthropic Messages listing/);
   assert.match(out, /provider "anth" created/);
   assert.match(read(home, WEB), /api: anthropic-messages/);
+  assert.match(out, /opencode .* skipped — .*anthropic-messages/);
+  assert.match(out, /hermes .* skipped — .*anthropic-messages/);
+  assert.equal(read(home, oc), "{}");
+  assert.equal(read(home, hermes), "providers:\n");
 });
 
 test("add --target all detects a Gemini endpoint and writes the dsh route", async () => {

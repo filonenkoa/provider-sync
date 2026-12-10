@@ -31,8 +31,9 @@ test("parses wrapped lists and tolerates junk", () => {
   assert.deepEqual(parseCredentialList("[]"), {});
 });
 
-test("OPENCODE_DB wins over the default location", () => {
-  const b = detectBackend({ env: { OPENCODE_DB: "/somewhere/else.db" } });
+test("OPENCODE_DB selects the path for a detected V2 installation", () => {
+  const home = homeWith({ ".config/opencode/cli.json": "{}" });
+  const b = detectBackend({ env: { HOME: home, OPENCODE_DB: "/somewhere/else.db" } });
   assert.equal(b.mode, "db");
   // path.resolve is drive-relative on Windows, so compare resolved forms
   assert.equal(b.dbPath, path.resolve("/somewhere/else.db"));
@@ -43,23 +44,38 @@ test("the documented default honours XDG_DATA_HOME", () => {
   assert.equal(defaultDbPath({ XDG_DATA_HOME: "/xdg" }), path.join("/xdg", "opencode", "opencode.db"));
 });
 
-test("no database means the legacy file", () => {
-  const home = mkdtempSync(path.join(tmpdir(), "ps-v1-"));
-  try {
-    assert.equal(detectBackend({ env: { XDG_DATA_HOME: path.join(home, "data") } }).mode, "json");
-  } finally { rmSync(home, { recursive: true, force: true }); }
+test("a fresh home without V2 markers falls back to the legacy file", () => {
+  const home = homeWith({});
+  assert.equal(detectBackend({ env: { HOME: home } }).mode, "json");
 });
 
-test("any *.db in the data directory means 2.x, whichever release channel", () => {
-  const home = mkdtempSync(path.join(tmpdir(), "ps-chan-"));
-  try {
-    const dir = path.join(home, "opencode");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, "opencode-beta.db"), "x");
-    const b = detectBackend({ env: { XDG_DATA_HOME: home } });
-    assert.equal(b.mode, "db");
-    assert.match(b.dbPath, /opencode-beta\.db$/);
-  } finally { rmSync(home, { recursive: true, force: true }); }
+test("a V2 service registration identifies a channel database even alongside a migrated auth.json", () => {
+  const home = homeWith({
+    ".local/state/opencode/service.json": "{}",
+    "data/opencode/opencode-beta.db": "x", "data/opencode/auth.json": "{}",
+  });
+  const b = detectBackend({ env: { HOME: home, XDG_DATA_HOME: path.join(home, "data") } });
+  assert.equal(b.mode, "db");
+  assert.match(b.dbPath, /opencode-beta\.db$/);
+});
+
+test("the V1 session database is not a V2 credential store, including under XDG_DATA_HOME", async () => {
+  const home = homeWith({
+    "data/opencode/opencode.db": "x",
+    "data/opencode/auth.json": JSON.stringify({ local: { type: "api", key: "OLD" } }),
+    ".config/opencode/config.json": JSON.stringify({ provider: { local: { models: {} } } }),
+  });
+  const data = path.join(home, "data");
+  for (const extra of [{}, { OPENCODE_DB: path.join(data, "opencode/opencode.db") }]) {
+    const text = flat(await runCliAsyncP(home, ["list", "--target", "opencode"], { XDG_DATA_HOME: data, ...extra }));
+    assert.match(text, /local 0 models - key(?:\n|$)/);
+    assert.doesNotMatch(text, /credentials live in OpenCode's database|may be stale/);
+  }
+});
+
+test("an arbitrary database without V2-specific files does not establish a V2 installation", () => {
+  const home = homeWith({ "data/opencode/other.db": "" });
+  assert.equal(detectBackend({ env: { HOME: home, XDG_DATA_HOME: path.join(home, "data") } }).mode, "json");
 });
 
 test("derefKey resolves {env:VAR} from the process environment", () => {
@@ -131,6 +147,7 @@ const withFakeOpencode = async (home, args, extraEnv = {}) =>
 
 test("on 2.x, add --key stores it in the config entry, never in auth.json", { skip: process.platform === "win32" }, async () => {
   const home = homeWith({
+    ".config/opencode/cli.json": "{}",
     ".config/opencode/opencode.jsonc": OC_CFG.replace("__URL__", url),
     ".local/share/opencode/opencode.db": "SQLite format 3\0",
   });
@@ -147,6 +164,7 @@ test("on 2.x, add --key stores it in the config entry, never in auth.json", { sk
 
 test("on 2.x, list shows that a credential exists but not its value", { skip: process.platform === "win32" }, async () => {
   const home = homeWith({
+    ".config/opencode/cli.json": "{}",
     ".config/opencode/opencode.jsonc": OC_CFG.replace("__URL__", url),
     ".local/share/opencode/opencode.db": "SQLite format 3\0",
   });
@@ -196,6 +214,7 @@ test("both config schemas round-trip a key", () => {
 
 test("a mixed install still uses the readable key and says it may be stale", { skip: process.platform === "win32" }, async () => {
   const home = homeWith({
+    ".config/opencode/cli.json": "{}",
     ".config/opencode/opencode.jsonc": OC_CFG.replace("__URL__", url),
     ".local/share/opencode/opencode.db": "SQLite format 3\0",      // 2.x store exists
     ".local/share/opencode/auth.json": JSON.stringify({ v2prov: { type: "api", key: "OLD" } }),
@@ -209,6 +228,7 @@ test("a mixed install still uses the readable key and says it may be stale", { s
 
 test("a database with no listable CLI reports unknown, not no-key", { skip: process.platform === "win32" }, async () => {
   const home = homeWith({
+    ".config/opencode/cli.json": "{}",
     ".config/opencode/opencode.jsonc": OC_CFG.replace("__URL__", url),
     ".local/share/opencode/opencode.db": "SQLite format 3\0",
   });
@@ -274,6 +294,7 @@ test("hermes sync explains a key stored in the opencode database, and --key stil
   try {
     const u = `http://127.0.0.1:${srv.address().port}/v1`;
     const home = homeWith({
+      ".config/opencode/cli.json": "{}",
       ".config/opencode/opencode.jsonc": `{\n  "provider": {\n    "v2prov": { "options": { "baseURL": "${u}" }, "models": {} }\n  }\n}\n`,
       ".local/share/opencode/opencode.db": "SQLite format 3\0",
       ".hermes/config.yaml": `custom_providers:\n  - name: H\n    base_url: ${u}\n    api_key: dummy\n    models:\n      m1:\n        context_length: 4096\n`,
@@ -292,6 +313,7 @@ test("hermes sync explains a key stored in the opencode database, and --key stil
 
 test("list --target hermes does not print the opencode key-store line", { skip: process.platform === "win32" }, async () => {
   const home = homeWith({
+    ".config/opencode/cli.json": "{}",
     ".config/opencode/opencode.jsonc": OC_CFG.replace("__URL__", url),
     ".local/share/opencode/opencode.db": "SQLite format 3\0",
     ".hermes/config.yaml": `custom_providers:\n  - name: H\n    base_url: ${url}\n    api_key: dummy\n    models:\n      m1:\n        context_length: 4096\n`,

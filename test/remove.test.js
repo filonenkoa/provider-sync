@@ -3,7 +3,7 @@
 // deliberately deleted model.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, rmSync, chmodSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
@@ -145,6 +145,33 @@ test("remove refuses an unparseable requested entry instead of claiming success"
   assert.notEqual(bad.status, 0);
   assert.match(bad.out, /hermes.*entry "bad" skipped — .*inline value/);
   assert.equal(read(home, ".hermes/config.yaml"), before, "nothing was written");
+});
+
+test("remove reports an opaque root providers mapping and cannot tombstone a model inside it", () => {
+  const file = ".hermes/config.yaml";
+  const text = `providers: {office: {api: "${url}", models: {m1: {}}}}\n`;
+  const home = homeWith({ [file]: text });
+  const refused = runFail(home, ["remove", "office", "--model=m1", "--target=hermes", "--apply"]);
+  assert.match(refused.out, /hermes.*skipped.*providers:/);
+  assert.equal(read(home, file), text);
+  assert.equal(existsSync(statePath(home)), false);
+});
+
+test("removing the last Hermes entry keeps the empty collection and its header comment", () => {
+  const file = ".hermes/config.yaml";
+  const home = homeWith({ [file]: `providers:  # local routes\n  p:\n    api: ${url}\n` });
+  runCli(home, ["remove", "p", "--target=hermes", "--apply"]);
+  assert.equal(read(home, file), "providers: {}  # local routes\n");
+});
+
+test("an opaque Hermes surface does not roll back removal from a writable sibling", () => {
+  const file = ".hermes/config.yaml";
+  const fixed = `providers: {fixed: {api: "${url}"}}\n`;
+  const home = homeWith({ [file]: fixed + `custom_providers:\n  - name: live\n    base_url: ${url}\n` });
+  const partial = runFail(home, ["remove", "live", "--target=hermes", "--apply"]);
+  assert.match(partial.out, /hermes\s+removed 1 entry/);
+  assert.match(partial.out, /hermes\s+skipped — providers:/);
+  assert.equal(read(home, file), fixed + "custom_providers: []\n");
 });
 
 test("remove --model skips a flow-style Hermes entry and records no tombstone", () => {
@@ -444,4 +471,262 @@ test("remove --target dsh without a dsh home is skipped, not an error", () => {
   const out = flat(runCli(home, ["remove", "dropme", "--target", "dsh", "--apply"]));
   assert.match(out, /dsh.*not found — skipped/);
   assert.match(read(home, ".config/opencode/opencode.jsonc"), /dropme/, "opencode was not touched");
+});
+
+test("a blank --model is never interpreted as a request to remove or restore everything", () => {
+  const file = ".config/opencode/opencode.jsonc";
+  const home = homeWith({ [file]: OC() });
+  runCli(home, ["remove", "dropme", "--model", "m2", "--apply"]);
+  const config = read(home, file);
+  const exclusions = readFileSync(statePath(home), "utf8");
+  for (const [command, rest] of [["remove", ["--apply"]], ["restore", []]]) {
+    for (const args of [["--model="], ["--model", " "], ["--model=m1", "--model="]]) {
+      const bad = runFail(home, [command, "dropme", ...args, ...rest]);
+      assert.match(bad.out, /--model.*value/);
+      assert.equal(read(home, file), config);
+      assert.equal(readFileSync(statePath(home), "utf8"), exclusions);
+    }
+  }
+});
+
+test("remove follows a single URL match in every harness regardless of which id was named", async () => {
+  for (const from of ["oc-route", "h-route", "d-route"]) {
+    const ocFile = ".config/opencode/opencode.jsonc";
+    const hFile = ".hermes/config.yaml";
+    const home = homeWith({
+      [ocFile]: JSON.stringify({ providers: { "oc-route": { settings: { baseURL: url }, models: { m1: {} } } } }),
+      [hFile]: `providers:\n  h-route:\n    api: ${url}\n    models:\n      m1: {}\n`,
+      [WEB]: DSH_PATCH().replace("keep:", "d-route:").replace(/ {6}dropme:[\s\S]*$/, ""),
+    });
+    const preview = flat(runCli(home, ["remove", from]));
+    assert.equal(preview.match(/1 entry would be removed/g)?.length, 3, from);
+    assert.match(read(home, WEB), /d-route:/);
+    runCli(home, ["remove", from, "--apply"]);
+    assert.deepEqual(JSON.parse(read(home, ocFile)).providers, {});
+    assert.doesNotMatch(read(home, WEB), /d-route:/);
+    assert.doesNotMatch(read(home, hFile), /h-route:/);
+    const after = await runCliAsyncP(home, ["sync", "--apply"]);
+    assert.match(after, /mesh: in sync/);
+  }
+});
+
+test("alias removal checks the actual OpenCode and Hermes routing references", () => {
+  const oc = ".config/opencode/opencode.jsonc", he = ".hermes/config.yaml";
+  const files = {
+    [oc]: JSON.stringify({ model: "office/m1", provider: { office: { options: { baseURL: url }, models: { m1: {} } } } }),
+    [he]: `model:\n  provider: home\nproviders:\n  home:\n    api: ${url}\n`,
+    [WEB]: DSH_PATCH().replace(/ {6}dropme:[\s\S]*$/, ""),
+  };
+  const home = homeWith(files);
+  const result = runFail(home, ["remove", "keep", "--apply"]);
+  assert.match(result.out, /opencode model = office\/m1/);
+  assert.match(result.out, /hermes model.provider = home/);
+  for (const [rel, text] of Object.entries(files)) assert.equal(read(home, rel), text);
+});
+
+test("removing an upstream model protects defaults that refer to it through an OpenCode alias", () => {
+  const file = ".config/opencode/opencode.jsonc";
+  const config = JSON.stringify({ model: "office/coding", providers: {
+    office: { settings: { baseURL: url }, models: { coding: { modelID: "m2" }, m1: {} } },
+  } });
+  const home = homeWith({ [file]: config });
+  assert.match(runFail(home, ["remove", "office", "--model=m2", "--apply"]).out, /office\/coding would dangle/);
+  assert.equal(read(home, file), config);
+  runCli(home, ["remove", "office", "--model=m2", "--force", "--apply"]);
+  const after = JSON.parse(read(home, file));
+  assert.deepEqual(Object.keys(after.providers.office.models), ["m1"]);
+  assert.equal(after.model, "office/coding", "only --force permits leaving a dangling reference");
+});
+
+test("YAML comments on top-level Hermes references do not bypass the removal guard", () => {
+  const file = ".hermes/config.yaml";
+  const top = 'model: # current selection\n  provider: "office" # the interactive default\n';
+  const home = homeWith({ [file]: `${top}providers:\n  office:\n    api: ${url}\n    models:\n      live: {}\n` });
+  assert.match(runFail(home, ["remove", "office", "--apply"]).out, /hermes model.provider = office would dangle/);
+  assert.ok(read(home, file).startsWith(top));
+});
+
+test("ambiguous URL aliases and one ID naming different servers require --force before writing", () => {
+  const oc = ".config/opencode/opencode.jsonc";
+  const home = homeWith({ [oc]: OC(), [WEB]: DSH_PATCH() });
+  const ambiguous = runFail(home, ["remove", "keepme", "--apply"]);
+  assert.match(ambiguous.out, /dsh.*--force/);
+  assert.equal(read(home, oc), OC());
+  const single = DSH_PATCH().replace("      dropme:", "      keepme:").replace(`baseURL: ${url}\n        apiKeyEnv: DROP`, "baseURL: http://second.invalid/v1\n        apiKeyEnv: DROP");
+  writeFileSync(path.join(home, WEB), single);
+  assert.match(runFail(home, ["remove", "keepme", "--apply"]).out, /different.*--force/);
+  assert.equal(read(home, WEB), single);
+});
+
+test("an explicit endpoint is not a direct Hermes route name and ambiguity still requires --force", () => {
+  const file = ".hermes/config.yaml";
+  const doc = `providers:\n  first:\n    api: ${url}\n  second:\n    api: ${url}\n`;
+  const home = homeWith({ [file]: doc });
+  assert.match(runFail(home, ["remove", url, "--target=hermes", "--apply"]).out, /--force/);
+  assert.equal(read(home, file), doc);
+  runCli(home, ["remove", url, "--target=hermes", "--force", "--apply"]);
+  assert.equal(read(home, file), "providers: {}\n");
+});
+
+test("one directly named route cannot delete two aliases in the other Hermes surface without --force", () => {
+  const file = ".hermes/config.yaml";
+  const doc = `providers:\n  office:\n    api: ${url}\ncustom_providers:\n- name: west\n  base_url: ${url}\n- name: east\n  base_url: ${url}\n`;
+  const home = homeWith({ [file]: doc });
+  assert.match(runFail(home, ["remove", "office", "--apply"]).out, /--force/);
+  assert.equal(read(home, file), doc);
+});
+
+test("Hermes fallbacks with comments and flow-style top-level selections are protected", () => {
+  const file = ".hermes/config.yaml";
+  for (const top of [
+    'model:\n  fallback_providers: ["west, local", office] # other accounts\n',
+    'model: {provider: office, default: m} # selected account\n',
+    'model:\n  provider: office\n  options:\n    provider: unrelated\n',
+  ]) {
+    const doc = `${top}providers:\n  office:\n    api: ${url}\n`;
+    const home = homeWith({ [file]: doc });
+    assert.match(runFail(home, ["remove", "office", "--target=hermes", "--apply"]).out, /hermes model\..*would dangle/);
+    assert.equal(read(home, file), doc);
+  }
+});
+
+test("a quoted fallback name containing a comma identifies the exact Hermes route", () => {
+  const file = ".hermes/config.yaml";
+  const doc = `model: {fallback_providers: ["west, local", other]}\nproviders:\n  "west, local":\n    api: ${url}\n`;
+  const home = homeWith({ [file]: doc });
+  assert.match(runFail(home, ["remove", "west, local", "--target=hermes", "--apply"]).out, /fallback_providers contains west, local/);
+  assert.equal(read(home, file), doc);
+});
+
+test("the top-level Hermes fallback chain protects its provider and its specific model", () => {
+  const file = ".hermes/config.yaml";
+  for (const chain of [
+    "fallback_providers:\n- provider: unrelated\n  model: m1\n- model: m2 # alternate\n  provider: office\n",
+    "fallback_providers: [{model: m2, provider: office}, {provider: unrelated, model: m1}]\n",
+  ]) {
+    const doc = `${chain}providers:\n  office:\n    api: ${url}\n    models:\n      m1: {}\n      m2: {}\n`;
+    const home = homeWith({ [file]: doc });
+    for (const args of [[], ["--model=m2"]])
+      assert.match(runFail(home, ["remove", "office", "--target=hermes", "--apply", ...args]).out, /fallback_providers.*would dangle/);
+    assert.equal(read(home, file), doc);
+    runCli(home, ["remove", "office", "--model=m1", "--target=hermes", "--apply"]);
+    assert.ok(read(home, file).startsWith(chain));
+    runCli(home, ["remove", "office", "--target=hermes", "--apply", "--force"]);
+    assert.ok(read(home, file).startsWith(chain));
+  }
+});
+
+test("restore by URL reverses a removal from OpenCode alone", () => {
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify({ provider: {
+    office: { options: { baseURL: url }, models: { m2: {} } },
+  } }) });
+  runCli(home, ["remove", url, "--target=opencode", "--model=m2", "--apply"]);
+  assert.equal(state(home).excluded.length, 1);
+  assert.match(runCli(home, ["restore", url, "--target=opencode", "--model=m2"]), /opencode.*restored/);
+  assert.deepEqual(state(home).excluded, []);
+});
+
+test("restore follows the endpoint to older id-only exclusions in another harness", () => {
+  const keep = { target: "opencode", provider: "unrelated", models: ["m"] };
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": JSON.stringify({ providers: { office: { settings: { baseURL: url } } } }),
+    ".hermes/config.yaml": `providers:\n  home:\n    api: ${url}\n`,
+    ".config/provider-sync/state.json": JSON.stringify({ version: 1, excluded: [
+      { target: "opencode", provider: "office", models: ["m"] }, keep,
+    ] }),
+  });
+  assert.match(runCli(home, ["restore", "home", "--model=m"]), /opencode.*restored/);
+  assert.deepEqual(state(home).excluded, [keep]);
+});
+
+test("restore does not infer a selected target's endpoint from an unselected target's exclusion", () => {
+  const original = JSON.stringify({ version: 1, excluded: [
+    { target: "hermes", provider: "lab", baseURL: url, models: ["m"] },
+    { target: "opencode", provider: "office", baseURL: url, models: ["m"] },
+  ] });
+  const file = ".config/provider-sync/state.json";
+  const home = homeWith({ [file]: original });
+  assert.match(runCli(home, ["restore", "lab", "--target=opencode"]), /nothing to restore/);
+  assert.equal(read(home, file), original);
+});
+
+test("restore follows the live home-level dsh route instead of its shadowed profile", () => {
+  const live = "http://live.example/v1";
+  const route = (base) => `- id: llm-pi-ai\n  config:\n    providers:\n      lab:\n        baseURL: ${base}\n`;
+  const keep = { target: "opencode", provider: "office", baseURL: url, models: ["m"] };
+  const home = homeWith({
+    [WEB]: route(url), ".dsh/cordis.patch.yml": route(live),
+    ".config/provider-sync/state.json": JSON.stringify({ version: 1, excluded: [
+      keep, { target: "opencode", provider: "other", baseURL: live, models: ["m"] },
+    ] }),
+  });
+  runCli(home, ["restore", "lab"]);
+  assert.deepEqual(state(home).excluded, [keep]);
+  assert.equal(read(home, WEB), route(url));
+  assert.equal(read(home, ".dsh/cordis.patch.yml"), route(live));
+});
+
+test("restore uses the effective OpenCode route when a native provider shadows a legacy one", () => {
+  const keep = { target: "hermes", provider: "first", baseURL: url, models: ["m"] };
+  const live = "http://live.example/v1";
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": JSON.stringify({
+      provider: { lab: { options: { baseURL: url } } }, providers: { lab: { settings: { baseURL: live } } },
+    }),
+    ".config/provider-sync/state.json": JSON.stringify({ version: 1, excluded: [
+      keep, { target: "hermes", provider: "second", baseURL: live, models: ["m"] },
+    ] }),
+  });
+  runCli(home, ["restore", "lab"]);
+  assert.deepEqual(state(home).excluded, [keep]);
+});
+
+test("dsh-only restore finds a renamed route by URL and does not rewrite state for absent models", () => {
+  const home = homeWith({ [WEB]: DSH_PATCH() });
+  runCli(home, ["remove", "dropme", "--model=m2", "--target=dsh", "--apply"]);
+  writeFileSync(path.join(home, WEB), read(home, WEB).replace("dropme:", "renamed:"));
+  const missing = runCli(home, ["restore", "renamed", "--model=m3", "--target=dsh"]);
+  assert.match(missing, /nothing to restore/);
+  assert.match(runCli(home, ["restore", "renamed", "--model=m2", "--target=dsh"]), /restored/);
+  assert.deepEqual(state(home).excluded, []);
+});
+
+test("model removal and restore follow the same group when the command names the dsh alias", () => {
+  const oc = ".config/opencode/opencode.jsonc", he = ".hermes/config.yaml";
+  const home = homeWith({
+    [oc]: JSON.stringify({ providers: { office: { settings: { baseURL: url }, models: { m2: {} } } } }),
+    [he]: `providers:\n  home:\n    api: ${url}\n    models:\n      m2: {}\n`,
+    [WEB]: DSH_PATCH().replace(/ {6}keep:[\s\S]*?(?= {6}dropme:)/, ""),
+  });
+  runCli(home, ["remove", "dropme", "--model=m2", "--apply"]);
+  assert.deepEqual(state(home).excluded.map((e) => e.provider).sort(), ["dropme", "home", "office"]);
+  runCli(home, ["restore", "dropme", "--model=m2"]);
+  assert.deepEqual(state(home).excluded, []);
+});
+
+test("purging by another harness's id checks credential ownership for each removed dsh alias", () => {
+  const secondProfile = DSH_PATCH().replace(/ {6}dropme:[\s\S]*$/, "").replace("keep:", "archive:");
+  const home = homeWith({
+    ".config/opencode/opencode.jsonc": JSON.stringify({ provider: { office: { options: { baseURL: url } } } }),
+    [WEB]: DSH_PATCH(), ".dsh/profiles/other/cordis.patch.yml": secondProfile,
+    [STORE]: "version: 1\nrefs:\n  SHARED_API_KEY: fixture-shared\n  DROP_API_KEY: fixture-drop\n",
+  });
+  const out = runCli(home, ["remove", "office", "--force", "--apply", "--purge-credentials"]);
+  assert.match(out, /dsh\s+removed 2 entries/);
+  assert.match(read(home, STORE), /SHARED_API_KEY: fixture-shared/);
+  assert.doesNotMatch(read(home, STORE), /DROP_API_KEY/);
+});
+
+test("a failed state write rolls back removed routes and their purged credentials", () => {
+  const stateFile = ".config/provider-sync/state.json";
+  const files = {
+    [WEB]: DSH_PATCH(), [STORE]: "version: 1\nrefs:\n  DROP_API_KEY: fixture\n",
+    [stateFile]: JSON.stringify({ version: 1, excluded: [{ target: "dsh", provider: "dropme", models: ["m"] }] }),
+  };
+  const home = homeWith(files);
+  mkdirSync(path.join(home, `${stateFile}.tmp-provider-sync`));
+  if (process.platform !== "win32") chmodSync(path.join(home, STORE), 0o400);
+  assert.match(runFail(home, ["remove", "dropme", "--apply", "--purge-credentials", "--target=dsh"]).out, /tmp-provider-sync/);
+  for (const [file, text] of Object.entries(files)) assert.equal(read(home, file), text);
+  if (process.platform !== "win32") assert.equal(statSync(path.join(home, STORE)).mode & 0o777, 0o400);
 });

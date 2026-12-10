@@ -20,7 +20,7 @@ npm link
 ```sh
 command -v provider-sync || echo 'export PATH="$(npm prefix -g)/bin:$PATH"' >> ~/.bashrc
 source ~/.bashrc
-provider-sync --version   # 1.3.2
+provider-sync --version   # prints the installed version
 ```
 
 Prefer no npm? Symlink it into a directory you already keep bins in:
@@ -52,7 +52,7 @@ provider-sync sync --apply    # apply the drift it reported
 `list` on a machine with all three harnesses:
 
 ```
-opencode  ~/.config/opencode/opencode.jsonc
+opencode  ~/.config/opencode/opencode.jsonc (providers in this file only)
   3090                 26 models  http://100.64.0.10:64980/v1  key (config)
   local-lmstudio        2 models  http://localhost:1234/v1  no-key
 keys      ~/.local/share/opencode/opencode.db  credentials live in OpenCode's database …
@@ -75,7 +75,7 @@ alex4090: OFFLINE (timeout) — skipped
 3 change(s) pending — re-run with --apply to write
 ```
 
-Offline or auth-failing servers are reported and skipped; the rest of the run is unaffected.
+The server phase skips endpoints that are offline or reject authentication. The report identifies any subsequent mesh addition taken from a cached catalog.
 
 ## Commands
 
@@ -99,7 +99,9 @@ A harness that is not installed is reported as `not found — skipped` instead o
 
 ### `provider-sync add <id> <baseURL> [options]`
 
-Registers or updates one provider everywhere. Upsert: models missing on the server are removed, new ones added, server-reported context and modalities applied, configured values kept when the server reports nothing. Re-running against a moved server re-points it instead of duplicating (entries are matched by base URL, then by id). Every managed model also gets a recent release date so OpenCode's desktop/web picker does not hide it as a 1970 model.
+Registers or updates one provider in the selected harnesses. Models missing from a complete server listing are removed, new ones added, and reported context and modalities applied. OpenCode uses the provider ID; Hermes and dsh also match an existing endpoint registered under a different name. Each managed OpenCode model gets a recent release date so the desktop/web picker does not hide it as a 1970 model.
+
+When several OpenCode or dsh routes share a URL, `add` prefers the named route and its account's catalog. An ID alone does not authorize borrowing an OpenCode key for a new endpoint. To move a route with a provider API key, supply `--key` or `--key-env` for the new URL. For an OpenCode route with a credential `env` list, custom request headers, or model/variant API keys, use a new ID: replacing the provider key would leave those fields attached to the new endpoint. A refusal by an explicitly selected Hermes or dsh writer is reported and exits non-zero.
 
 | Option | Effect |
 | --- | --- |
@@ -107,7 +109,7 @@ Registers or updates one provider everywhere. Upsert: models missing on the serv
 | `--key K` | API key. Stored per harness (see [Keys](#keys)). |
 | `--key-env VAR` | Store a reference instead of the secret — `{env:VAR}` in OpenCode, `key_env:` in Hermes, `apiKeyEnv:` in dsh. In OpenCode and Hermes it replaces a literal key already written in the config; the old key is used only to probe while the named variable is unset here. Nothing secret is written. |
 | `--username U --password P` | Unsloth UI login: provider-sync signs in and creates a persistent API key named after `<id>`. Both flags are required together, and only an Unsloth UI server accepts them; anything unused is reported. |
-| `--model M` | Model written into the Hermes entry's `model:` field (default: the first the server reports). Pass it once — repeated `--model` is for `remove`/`restore`. |
+| `--model M` | Default model in the Hermes provider entry (`default_model:` or `model:`, never the top-level selection). Defaults to the first visible model. Pass it once — repeated `--model` is for `remove`/`restore`. |
 | `--ctx N` | Context for models whose server reports none (`0` = write no limit). Without it, provider-sync asks in a terminal and shows a guess with `--dry-run`. |
 | `--output N` | Max output tokens written into new limits (default `65536`). |
 | `--target T` | `all` (default) \| `opencode` \| `hermes` \| `dsh` — only these are written. |
@@ -123,7 +125,7 @@ A harness that is not installed is **skipped, not created**: a machine with no O
 | --- | --- |
 | `--apply` | Write what was reported. Without it nothing is written. |
 | `--target T` | Which harness(es) to check: `all` (default) \| `opencode` \| `hermes` \| `dsh`. |
-| `--provider ID` | One OpenCode provider. An unknown or `disabled_providers` id is refused, not silently reported as "nothing to do". |
+| `--provider ID` | Check only this OpenCode provider, even with `--target all`. Hermes, dsh and mesh are not run. An unknown, disabled or URL-free provider cannot be explicitly synced. |
 | `--profile NAME` | dsh profile to read (default `web`, else the only one there is). |
 | `--ctx N`, `--output N` | As in `add` — context for models the server reports none for. |
 | `--key K` | A key to use **for this run only** (e.g. one that lives in OpenCode's database and cannot be read). Never stored. |
@@ -139,7 +141,7 @@ Asks, per model whose server reports no context window: **Enter** = best known v
 
 ### `provider-sync remove <id> [--model M]… [options]`
 
-Removes a provider — or just the named models — from OpenCode (both entry shapes), both Hermes surfaces and dsh. Without `--apply` it only reports what it would remove. In Hermes, removal matches the provider's id/key/name first, then follows that server into the **other** surface, so a copy registered there under a different name does not survive; a pure base-URL match with several hits is ambiguous without `--force`.
+Removes a provider — or just the named models — from the selected harnesses. Without `--apply` it only reports what it would remove. An explicit provider name takes precedence in its own harness. The command follows its endpoint into the other harnesses and the other Hermes surface, including copies registered under different names. If a name refers to different endpoints, or there are several candidate routes in a harness with no direct name match, the command refuses before writing. Use `--target` with the local route name to narrow the removal, or `--force` to accept the matches.
 
 A removed **model** is recorded as a tombstone in `~/.config/provider-sync/state.json` (the path honors `PS_STATE`). Every harness is server-authoritative, so without the tombstone the next `sync --apply` would simply add the model back. A removed **provider** drops its tombstones instead, so re-adding the provider later starts clean. `list` shows how many models a provider has hidden by tombstones.
 
@@ -147,26 +149,26 @@ When Hermes cannot be rewritten, nothing is claimed: a model in a flow-style ent
 
 | Option | Effect |
 | --- | --- |
-| `--model M` | Remove one model (repeatable). Without it the whole provider entry is removed. |
+| `--model M` | Remove one model (repeatable). Omit the flag to remove the whole provider. An explicitly empty value is an error. |
 | `--apply` | Write the changes (default: report only). |
-| `--force` | Remove even though a reference would dangle, or when a Hermes match is ambiguous. |
+| `--force` | Remove even though a reference would dangle, or when an endpoint match is ambiguous. |
 | `--keep-exclusions` | Keep the tombstones of a removed provider. |
 | `--purge-credentials` | Also drop the provider's keys from `~/.dsh/.credentials.yaml` — only when no route in **any** dsh profile (or the settings/home-level document) still names the reference. OpenCode's own stores are never touched. `--dry-run` reports the keys it would drop. |
 | `--target T` | `all` (default) \| `opencode` \| `hermes` \| `dsh`. |
 | `--profile NAME` | dsh profile (default `web`, else the only one). |
 | `--dry-run` | Report only; wins over `--apply`. |
 
-A model referenced elsewhere — OpenCode's top-level `model`/`small_model`, Hermes' `model.provider`/`model.default` or a provider's `default_model` — makes `remove` refuse unless `--force` is given, so nothing is left dangling without an explicit decision. With `--force` the reference is left exactly as written and the run says it will point at a missing provider; it is never silently repointed to another model. dsh's managed `llm-pi-ai` providers block has no default-route field, so there is nothing there for provider-sync to check or rewrite. Removing an absent provider/model is idempotent: it reports `nothing to remove` and exits 0.
+`remove` checks OpenCode's `model` and `small_model`, including model aliases. In Hermes it checks `model.provider`, `model.default`, per-provider defaults, and `fallback_providers` at the root or inside `model`. A fallback naming a specific provider and model protects that pair. If a reference would dangle, the command refuses before writing; `--force` leaves the reference in place and reports it. dsh's `llm-pi-ai` providers block has no default-route field. Removing an absent provider reports `nothing to remove`; explicitly removing a model from a known provider also records the exclusion when the model is absent from its cache.
 
-### `provider-sync restore <id> [--model M]… [--target T] [--dry-run]`
+### `provider-sync restore <id> [--model M]… [--target T] [--profile NAME] [--dry-run]`
 
-Lifts tombstones written by `remove`, so the next `sync --apply` re-adds the models the server still reports. Without `--model`, every tombstone of that provider is lifted. A tombstone matches either the provider id or its server URL, so a provider renamed after the removal is still found through its current endpoint. It writes only the state file — no harness config is touched.
+Lifts tombstones written by `remove`, so the next `sync --apply` re-adds the models the server still reports. Pass a provider ID or its URL. The current endpoint can identify a route under a different name in another selected harness. `restore` uses the effective OpenCode entry and respects a home-level dsh patch that overrides the profile. It looks up recorded aliases only in the selected targets. Without `--model`, all matching exclusions are lifted. Only the state file is written, and only if an exclusion changes.
 
 ### `provider-sync migrate --target opencode [--apply] [--dry-run]`
 
 Converts legacy OpenCode 1.x `provider.<id>` entries into the native 2.x `providers.<id>` shape (`npm` → `package`, `options` → `settings`, `modalities` → `capabilities`, `tool_call` → `capabilities.tools`, `reasoning` → `capabilities.reasoning`, `release_date` → `releaseDate`). This is what makes the desktop/web picker honour the release dates provider-sync writes: OpenCode 2.x drops the legacy `release_date` when it migrates an entry at load.
 
-The conversion is all-or-nothing per provider: a field with no native equivalent (a model-level `options`, `interleaved`, `status`, …) skips the whole entry with the reason, leaving the working legacy entry in place. A field neither shape defines — the `think` key some hand-edited configs carry, for example — is not something OpenCode ever reads: its v1 decoder ignores excess properties and its own migration drops them, so `migrate` drops it too and names the model it came from. A `providers.<id>` entry that already exists is never shadowed. Without `--apply` nothing is written; an applied write is atomic, backed up, schema-checked and read back, and the legacy entry is deleted only after the native one is on disk. Re-running is safe: it reports `nothing to migrate`.
+Migration preserves an inherited runtime, model aliases, the effective endpoint (`options.baseURL` before `api`), and supported headers, model options and variants. If a setting cannot be translated, the command reports why and leaves that provider in legacy form. A field neither model shape defines — the `think` key some hand-edited configs carry, for example — is dropped with a note. A `providers.<id>` entry that already exists is never shadowed. Without `--apply` nothing is written. The replacement is checked, written atomically with a backup, then read back; a mismatch restores the original file. Re-running reports `nothing to migrate` for entries already converted.
 
 ### `provider-sync update [--dry-run]`
 
@@ -181,7 +183,7 @@ updated ~/code/provider-sync (origin/main, 1 commit)
 
 The date comes from the release's `CHANGELOG.md` heading, then its `vX.Y.Z` tag, then its commit. `+N commits (date)` marks a checkout ahead of its version tag, so a release date is not mistaken for the date of the installed code. `--dry-run` fetches and reports the plan without moving the branch. `update` never touches a harness config or the tombstone state file.
 
-It refuses — and changes nothing — when the copy is not a git checkout (for example installed from an archive), the working tree has uncommitted changes, HEAD is detached, the branch has no upstream, or local and upstream history have diverged. `--apply` is not needed and is rejected.
+It refuses to move the branch when the copy is not a git checkout (for example installed from an archive), the working tree has uncommitted changes, HEAD is detached, the branch has no upstream, or local and upstream history have diverged. `--apply` is not needed and is rejected.
 
 ### Flags it refuses
 
@@ -198,8 +200,8 @@ Provider state is usually spread unevenly: a server registered in OpenCode only,
 - **`--provider ID` disables mesh** — that run is a check of one OpenCode provider.
 - **Adds and enriches only.** Mesh never removes a provider, a model or a key. Removal stays with the server phase and `remove`; tombstones written by `remove` are read and honoured, so a model the user deleted is not resurrected from another harness's cache.
 - **Models:** for a reachable server, the live listing is the truth (a model the config has and the server dropped is not copied as an addition). When the server is unreachable, the union of the harnesses' cached models is used, minus tombstones. A reachable server reporting **zero** models is a skip, not a fallback to caches. Context, input modalities and release dates are merged per model, preferring dsh, then OpenCode, then Hermes; a context value that differs across harnesses is reported as a note when mesh merges it.
-- **Keys:** a literal key or an environment reference (`{env:VAR}`, `key_env:`, `apiKeyEnv:`) is copied. Values that live in OpenCode's `auth.json` or database, in `~/.hermes/.env`, or in `~/.dsh/.credentials.yaml` are used **only to probe the server** and are never written to another harness; a provider added that way gets no key (or `dummy` where the protocol requires one). An existing key in the target is never overwritten.
-- **Ids:** a new target entry takes the source provider's id when it is usable and not already taken by a different server, otherwise `host-port` with a numeric suffix (`127-0-0-1-8080`, then `-2`, …). Aliases — the same base URL under different ids — are one provider, not duplicates.
+- **Keys:** a configured literal key or environment reference (`{env:VAR}`, `key_env:`, `apiKeyEnv:`) can be copied. Values read from `auth.json`, the environment, `~/.hermes/.env` or the dsh credential store are probe-only. OpenCode database lookups read IDs, not key values. When only a private credential is available, a new target gets no key (or `dummy` where required). An existing target key is kept.
+- **Ids:** a new target entry takes the source id if it is free; on a collision it uses `host-port` with a numeric suffix if needed (e.g. `127-0-0-1-8080`, then `-2`). OpenCode overrides without a URL, known built-ins, and detected sign-ins reserve their IDs. An existing route matched by URL keeps its ID. On dsh, another route's sign-in or credential reference is also reserved.
 - **Protocols:** OpenCode and Hermes speak OpenAI-compatible only, so a dsh route using Anthropic or Gemini is skipped there with `skipped — non-OpenAI protocol`; dsh can receive any of its protocols but only when exactly one applies (ambiguity is a skip). An OpenCode package that does not map to a known protocol is skipped too.
 - **Disabled state is respected:** an OpenCode provider listed in `disabled_providers` is never written (it stays a source), and a Hermes entry with `enabled: false` is not a source; a target entry that is disabled or flow-style is not rewritten or duplicated.
 
@@ -212,11 +214,11 @@ mesh:
   hermes 127-0-0-1-8080: skipped — exists in a flow-style entry, cannot rewrite
 ```
 
-Known limits: a flow-style Hermes entry can be read but not rewritten; the offline union can briefly show a model the server no longer serves (until the next reachable `sync`); and mesh never deletes, so a stale provider left behind by hand stays until `remove` is used.
+The offline union can briefly show a model that the server no longer serves. For OpenCode, mesh checks the local catalog and reserves known built-in IDs, including the locally discovered `ollama`, `lmstudio` and `vllm` runtimes. The optional read-only `sqlite3` lookup also finds provider IDs in the checkpointed 2.x catalog and account records. When these sources are unavailable or stale, new built-in IDs and sign-ins may be unknown.
 
 ## How it works
 
-**Server detection.** Unsloth UI (root `/openapi.json` says so) → LM Studio (`/api/v0/models`; embedding models are skipped) → llama.cpp (`status.args` / `preset` / `architecture` in `/v1/models`) → any OpenAI-compatible server (`/v1/models`). For dsh routes the `api:` field decides the listing endpoint, as dsh itself does (see [DeepSeek Harness](#deepseek-harness-dsh)).
+**Server detection.** Unsloth UI (root `/openapi.json` says so) → LM Studio (a model listing at `/api/v0/models`; embedding models are skipped) → llama.cpp (`status.args` / `preset` / `architecture` in `/v1/models`) → an OpenAI-compatible model listing. HTTP 200 by itself is not a catalog. Models are removed only from a recognized, complete listing; an error on a continuation page is not evidence that the remaining models disappeared. For dsh routes the `api:` field decides the endpoint (see [DeepSeek Harness](#deepseek-harness-dsh)).
 
 **Context window, first match wins:**
 
@@ -225,7 +227,7 @@ Known limits: a flow-style Hermes entry can be read but not rewritten; the offli
 3. an interactive prompt in a terminal, with the best guess shown (Enter accepts it);
 4. omitted with a note when writing non-interactively without `--ctx` — in report mode a guess is displayed instead, so you can see what `--apply` would do.
 
-Configured values are never clobbered — re-ask them with `set-ctx`. Guesses are only ever hints: **Hermes and dsh receive server-reported context lengths only**, so their offline catalogs never contain a fabricated window.
+When the server omits context, an existing configured limit is retained. `set-ctx` can change it explicitly in OpenCode. The server phase does not write heuristic context guesses to Hermes or dsh; mesh can also transfer a context already declared for the same model in another harness.
 
 **Modalities.** llama.cpp's `architecture.input_modalities` is ground truth and corrects wrong declarations; LM Studio reports VLM models as text+image; otherwise a heuristic on the model id (`qwen3.8*` → text+image+video, `qwen*`/`gemma*` → text+image, else text).
 
@@ -233,13 +235,13 @@ Configured values are never clobbered — re-ask them with `set-ctx`. Guesses ar
 
 ## Keys
 
-Each harness keeps credentials where its own tool keeps them; provider-sync never writes OpenCode's own stores, and never prints a stored secret.
+`add` probes with the supplied `--key` or the value of `--key-env` when available; otherwise it looks for an existing credential for that endpoint. A value borrowed from a private store or resolved from an environment variable is never persisted as a literal. `--key-env` writes the reference; `--key` explicitly supplies a key to store.
 
-| Harness | `add --key K` writes | Resolution order when probing |
+| Harness | `add --key K` writes | Existing credential sources for probes |
 | --- | --- | --- |
-| OpenCode | the provider entry itself — `provider.<id>.options.apiKey` (1.x shape) or `providers.<id>.settings.apiKey` (2.x shape) — which OpenCode sends as the bearer token | entry value → `auth.json` (1.x) / database (2.x, presence only) → `--key K` for the run |
-| Hermes | `api_key:` in the entry (or `key_env: VAR` with `--key-env`) | entry literal → `${VAR}` / `key_env` from `~/.hermes/.env` → the OpenCode key of a provider on the same server URL → `--key K` |
-| dsh | `~/.dsh/.credentials.yaml` under the entry's reference — a new provider gets `<ID>_API_KEY`, dsh's own convention — mode `600`, because dsh refuses a store others can read | `apiKeyEnv` in the launch environment → that reference in the credential store → `~/.dsh/.env`; a route with **no** `apiKeyEnv` authenticates from its own record `llm-pi-ai/<route>` in the store (what a dsh sign-in writes), and provider-sync neither invents a reference over it nor prints it |
+| OpenCode | the provider entry itself — `provider.<id>.options.apiKey` (1.x shape) or `providers.<id>.settings.apiKey` (2.x shape) — which OpenCode sends as the bearer token | entry value, then `auth.json` (1.x); the 2.x database reports presence only |
+| Hermes | `api_key:` in the entry (or `key_env: VAR` with `--key-env`) | entry literal → `${VAR}` / `key_env` from `~/.hermes/.env` → the OpenCode key of a provider on the same server URL |
+| dsh | `~/.dsh/.credentials.yaml` (mode `600`). New references start at `<ID>_API_KEY`; if reserved, `_2`, `_3`, … are tried. Rotating a shared key gives the edited route its own reference. | `apiKeyEnv` in the launch environment → that reference in the credential store → `~/.dsh/.env`; a route with **no** `apiKeyEnv` authenticates from its own record `llm-pi-ai/<route>` in the store (what a dsh sign-in writes). |
 
 A keyless OpenAI-compatible dsh route gets the placeholder `dummy`, because such a request fails with `MISSING_CREDENTIAL` otherwise.
 
@@ -247,26 +249,28 @@ A keyless OpenAI-compatible dsh route gets the placeholder `dummy`, because such
 
 | File | What provider-sync does |
 | --- | --- |
-| `$OPENCODE_CONFIG`, else the first existing of `opencode.jsonc` / `opencode.json` / `config.json` in `$OPENCODE_CONFIG_DIR` or `~/.config/opencode` (override: `PS_CONFIG`) | provider entries: models, limits, modalities, and the API key. `jsonc` wins over `json`; `config.json` is a 1.x name that 2.x ignores (provider-sync says so when a 2.x database is present). Skipped if OpenCode is not installed. A symlinked config is written through to its target, and the link stays a link. |
-| `~/.local/share/opencode/auth.json`, `~/.local/share/opencode/opencode.db` | OpenCode's own credential stores. **Read-only for provider-sync**: presence is reported, a value is never printed, nothing is ever written. |
+| `$OPENCODE_CONFIG`, else `opencode.jsonc`, then `opencode.json` in `$OPENCODE_CONFIG_DIR` or the global OpenCode config directory (override: `PS_CONFIG`) | Provider entries: models, limits, modalities and the API key. The 1.x fallback also checks `config.json`. A symlinked config is written through to its target. |
+| `auth.json` and `opencode.db` in the OpenCode data directory (`$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`) | Read-only. An `auth.json` key can authenticate a probe for its configured endpoint. The 2.x database supplies provider IDs for collision checks and credential presence; its secret values are never selected. |
 | `~/.hermes/config.yaml` — the `providers:` mapping, or the legacy `custom_providers:` list when that is what the file carries (Hermes' config v12 migration moves the list into the mapping and deletes it; a file with neither gets `providers:`) | entries created/updated by `add`; their `models:` maps or lists (the offline fallback catalog) refreshed by `sync`. Surgical line edits — comments and every other field survive byte for byte. A symlinked config is written through to its target, and the link stays a link. Skipped if Hermes is not installed. |
 | `~/.hermes/.env` | key source for Hermes providers. Read-only. |
 | `~/.dsh/settings.yaml` (the dsh home is `$DSH_HOME`, tilde expanded, or `~/.dsh`) | the `llm-pi-ai` providers block of the pre-0.2 document. dsh imports this file into the active profile at its next boot and renames it `settings.yaml.imported`, so provider-sync writes here only while it exists (a re-created file is imported again). |
 | `~/.dsh/profiles/<name>/cordis.patch.yml` | the live provider state: `config.providers` of the `- id: llm-pi-ai` patch item. Default profile `web`; `--profile NAME` picks another; with no profile yet, `add` falls back to `settings.yaml`. Only the providers subtree is regenerated. |
-| `~/.dsh/.credentials.yaml` | dsh's credential store — written by `add --key`/`--key-env` (see [Keys](#keys)), mode `600`, values never printed. |
+| `~/.dsh/.credentials.yaml` | dsh's credential store — literal keys and the `dummy` placeholder are written owner-only (`600`); `--key-env` writes the reference in the route and stores no secret. |
 | `~/.config/provider-sync/state.json` (override: `PS_STATE`) | model tombstones written by `remove` and cleared by `restore`; keeps `sync`/`add` from re-adding deliberately removed models. Written atomically with a rotating backup and read back; a corrupt file is reported, never silently discarded. Never contains API keys. |
 
 ## Per-harness behaviour
 
 ### OpenCode
 
-**A config file is optional.** OpenCode 2.x ships models built into the binary and runs without any `opencode.jsonc`; starting it does not create one. On such an install `list`, `sync` and `remove` print `no config file — OpenCode runs on its built-in models`, which is a statement about provider-sync's work, not about OpenCode being missing. `provider-sync add <id> <baseURL>` creates the config and puts the provider in it; `sync --target opencode` with no config still stops with `add a provider first`.
+**A config file is optional.** OpenCode can run on built-in models without an `opencode.jsonc`. `list` shows providers declared in the selected file only; it does not enumerate the built-in catalog or merge global, project and managed config files the way OpenCode does. `add` creates a config when needed. `sync --target opencode --apply` can also create one if another harness has a provider to import. With no source there is nothing to write.
 
 Each provider is kept in **exactly one entry shape** — the one its entry already uses. A config may carry both the legacy `provider.<id>` shape and the 2.x native `providers.<id>` shape; on 2.x a native entry *replaces* a legacy one wholesale, so a second, partial entry for the same id would shadow and break the real provider. provider-sync therefore updates a `providers.<id>` entry in place (`package` / `settings` / `models`) and leaves a legacy one legacy (2.x migrates it at load). A brand-new provider follows the file's dialect: 2.x shape only in a config that has `providers` and no `provider`, legacy everywhere else.
 
+For a **new file**, `add` and mesh choose native `providers` when the OpenCode config directory contains `cli.json` or `service.json`, or its state directory contains `service.json`. Without a 2.x marker they use the compatible legacy shape. Both versions use SQLite; an `opencode.db` alongside `auth.json` does not identify a 2.x installation.
+
 OpenCode 2.x's desktop/web picker hides models whose release date is more than about six months old; a model without one reaches the client as `time.released: 0`, which it normalizes to `1970-01-01` and hides. provider-sync therefore writes the date a model was last seen — `releaseDate` in the native shape, `release_date` in the legacy one — and refreshes it after 90 days. OpenCode 2.x drops the legacy `release_date` during its migration, so the desktop fix reaches a legacy entry only after `provider-sync migrate --target opencode --apply` converts it to the native shape (see [above](#provider-sync-migrate---target-opencode---apply---dry-run)).
 
-After every write the config is checked against [OpenCode's own schema](https://opencode.ai/config.json) — unknown model keys, bad modalities and incomplete limits are reported; valid entries OpenCode knows about (`cost`, `variants`, `headers`, …) are not.
+OpenCode provider model entries are checked locally before a write, including known model fields, modalities and limits. These checks cover what provider-sync manages; see [OpenCode's published schema](https://opencode.ai/config.json) for the full config format. A configured model alias retains its selectable name and settings when its upstream model is still served.
 
 `disabled_providers` entries are skipped by `sync`.
 
@@ -274,13 +278,13 @@ After every write the config is checked against [OpenCode's own schema](https://
 
 **Both surfaces are managed.** Hermes config v12 keeps providers in the root `providers:` mapping; its migration moves the old `custom_providers:` list there and deletes it. provider-sync reads and writes whichever surface the file carries (a file carrying both is managed on both and says so), and a file with neither gets `providers:`. `add` matches by base URL across both surfaces, so re-running updates instead of duplicating.
 
-**Canonical v12 fields are read as Hermes reads them.** `api:` is the endpoint, with `base_url:` and `url:` accepted as aliases; `default_model:` is the model field, with `model:` as the alias; `models:` may be a mapping or a list (`- id: model`); `enabled: false` disables an entry — it is listed as `disabled` and `sync`/`add` leave it alone. Fields provider-sync does not manage (`discover_models`, `free_only`, `capabilities`, `extra_body`, …) are kept exactly as written, and one entry with an unknown layout does not stop the rest of the section from being processed.
+**Canonical v12 fields are read as Hermes reads them.** The endpoint is the first nonempty value of `api:`, `url:`, `base_url:` in that order. `default_model:` is the model field, with `model:` as its alias. `models:` may be a mapping or a list (`- id: model`). A provider with `enabled: false` is listed as disabled; `sync` and `add` leave it alone. Fields provider-sync does not manage (`discover_models`, `free_only`, `capabilities`, `extra_body`, …) are preserved, and one entry with an unknown layout does not stop the rest of the section from being processed.
 
 Only `context_length` is written per model — it is the only per-model field Hermes reads from config — and the file's own spelling and shape are preserved: a mapping stays a mapping, and a list stays a list (`- id: …` plus `context_length`). The top-level `model:` block is never touched.
 
-**A stale `default_model:` is repointed.** When the server no longer lists the model an entry's `default_model:` (or legacy `model:`) names, `sync` reports `~ default_model <old> -> <new> (no longer on server)` and, with `--apply`, repoints it at the first model the server reports — otherwise the catalog is right and Hermes still asks for a model that cannot be served. A default the server still lists is kept even when it is not the first model; one hidden only by `remove` (still on the server) is never repointed, and a value naming several models is reported and left as written.
+**A stale `default_model:` is repointed.** When the server no longer lists the model an entry's `default_model:` (or legacy `model:`) names, `sync` reports the change and repoints it to the first visible model on `--apply`. Repairing only the default does not rewrite `models:`. If a listing supplies no context for a model, its configured `context_length` is retained. A default still served, including one hidden by `remove`, is kept; a value naming several models is reported and left as written.
 
-An entry written in **flow style** (`- {name: x, base_url: y}`, or a one-line entry in the mapping) is listed but never rewritten: the surgical edits work on indented lines and cannot patch inside braces, so `sync` and `add` skip it and say so. The same holds for a comment inside an entry and for other shapes provider-sync cannot rewrite without guessing — each is reported as `skipped — <reason>`. `remove --model` follows the same rule: it reports the flow-style entry as skipped and records no tombstone, because hiding a model that is still visible in the file would be a false success. `add` does not append into a `providers:` mapping that still contains an entry it could not parse — it might duplicate a provider it cannot see — so it uses the legacy list when that one is clean, and otherwise refuses with the reason.
+In `custom_providers:`, a one-line entry such as `- {name: x, base_url: y}` is listed read-only. In the `providers:` mapping, a nonempty one-line entry is reported as an unsupported layout. `sync` and `add` skip entries they cannot safely edit, including catalogs with comments that a rewrite would discard. `remove --model` does not record an exclusion for a catalog it cannot change. `add` uses a clean legacy list if the mapping is only partly readable; if the same ID is unreadable or neither surface permits an append, it reports why.
 
 ### DeepSeek Harness (`dsh`)
 
@@ -288,7 +292,7 @@ An entry written in **flow style** (`- {name: x, base_url: y}`, or a one-line en
 
 **No default route.** The managed `llm-pi-ai` providers subtree has no default-route field. provider-sync never reads or rewrites dsh's default model/route selection, so a removal has no dsh default reference to check or dangle.
 
-**Probing follows the wire protocol.** `api: openai-completions` / `openai-responses` list at `{baseURL}/models` with a bearer token (llama.cpp and LM Studio keep their richer listings: allocated context, input modalities); `api: anthropic-messages` lists at `{root}/v1/models` with `x-api-key` and an `anthropic-version` header; `api: google-generative-ai` uses Gemini's own `{base}/models` with `x-goog-api-key` (falling back to `?key=` when the header is refused), strips the `models/` prefix from ids and reads `inputTokenLimit` as the context window (embedding-only models are skipped). `add` detects an Anthropic- or Gemini-compatible endpoint when the OpenAI listing does not answer and writes the matching `api:` for that route — whenever the selected targets include dsh (`all`, the default, or `--target dsh`); a run narrowed to OpenCode/Hermes does not probe dsh-only protocols. A Gemini endpoint is registered only in dsh — OpenCode and Hermes speak OpenAI-compatible HTTP, so they report a skip reason instead of receiving an entry that would fail every request. A route naming a protocol this build cannot serve is reported, never probed.
+**Probing follows the wire protocol.** `api: openai-completions` / `openai-responses` list at `{baseURL}/models` with a bearer token (llama.cpp and LM Studio keep their richer listings). `anthropic-messages` lists at `{root}/v1/models` with `x-api-key` and `anthropic-version`; `google-generative-ai` lists at `{base}/models` with `x-goog-api-key` (or `?key=` when the header is refused). Both paginated protocols are read to the last page. Gemini ids lose their `models/` prefix; `inputTokenLimit` is their context window and embedding-only models are skipped. When the targets include dsh, `add` can detect Anthropic-only and Gemini-only endpoints and register them **only in dsh**. It reports why the OpenAI-compatible targets were skipped. A run narrowed to OpenCode or Hermes does not probe dsh-only protocols.
 
 **Context.** dsh's LLM layer defaults to a context window of 1,000,000 when a model entry does not pin one. provider-sync compares server-reported values against that effective default, so a model the server says is 1M is already in sync and no redundant `contextWindow` is written; server-reported context is still pinned when it differs.
 
@@ -309,20 +313,20 @@ written:
   dsh-keys  ~/.dsh/.credentials.yaml  key "_3090_API_KEY" stored
 ```
 
-Every line says which file, what changed, and — when something was skipped — which of the two reasons it was (`not installed`, `not selected`, or the refusal itself). A silent skip is never the answer.
+Each line identifies the file and what changed, or gives the skip reason (`not installed`, `not selected`, or the writer's refusal).
 
 ## Safety
 
-- Every write — harness configs and the tombstone state file alike — is atomic (temp file + `fsync` + `rename`) and preceded by a `.bak-provider-sync-*` backup; the last 3 per file are kept. The state file is read back after writing, and a corrupt one produces a warning instead of being silently treated as empty.
+- Each file is written atomically (temp file + `fsync` + `rename`); before replacing an existing file, provider-sync keeps a `.bak-provider-sync-*` backup (last 3 per file). The state file is read back after writing, and a corrupt one produces a warning instead of being silently treated as empty.
 - A config that is a symlink stays a symlink: the write follows the link chain (relative targets included) and updates the file it points at, so a config kept in a dotfiles repository actually changes. A symlink loop is refused rather than replaced.
-- The Hermes config and the dsh configs are re-read after writing and rolled back from the backup if they no longer parse or say what was intended; the OpenCode config is validated against its schema.
-- `migrate` deletes a legacy entry only after its native replacement is on disk and reads back correctly; on a mismatch the previous file content is restored.
-- `remove` without `--apply` writes nothing. Removed models are recorded as tombstones in a separate state file, so a later sync cannot silently resurrect them; `restore` is the explicit way back.
-- `~/.dsh/.credentials.yaml` is written owner-only (`600`) — dsh refuses to load a store others can read. `remove --purge-credentials` deletes a reference only when no route in any dsh profile (and no settings/home-level document) still uses it; if one of those files cannot be read, the credential is kept with a note.
+- The Hermes config and the dsh configs are re-read after writing and rolled back from the backup if they no longer parse or say what was intended; OpenCode provider entries are checked before writing.
+- `migrate` stages the native replacement and legacy removal together; on a read-back mismatch the previous file content is restored.
+- `remove` without `--apply` writes nothing. `remove --apply` records model exclusions in the state file. If a later write fails, it rolls back the files it touched, including credential-store permissions. An abrupt process or machine shutdown between files can still leave a partial removal; the backups are per file.
+- `~/.dsh/.credentials.yaml` is written owner-only (`600`). `remove --purge-credentials` keeps sign-ins and key references still used by a route in any profile, by the settings/home-level document, or by a surviving sign-in record. If usage cannot be checked, it leaves the store intact and reports why.
 - `update` only fast-forwards a clean git checkout. It never merges, rebases, or touches harness configs; a dirty tree, detached HEAD, missing upstream or diverged history is a refusal.
 - Secrets are never printed; only where a key came from is.
-- Writing commands (`add`, `sync --apply`, `set-ctx`, `remove --apply`, `migrate --apply`) take an exclusive lock in the system temp directory keyed by the config directory, so two runs cannot interleave. Read-only commands never take it.
-- `--dry-run` never writes, in `add`, `sync`, `set-ctx`, `remove`, `migrate` and `update` alike, and wins over `--apply` on the same line.
+- Writing commands (`add`, `sync --apply`, `set-ctx`, `remove --apply`, `restore`, `migrate --apply`) lock the config directory and the resolved harness and state paths. Two writers sharing a file, including `PS_STATE`, cannot run together even with different homes or temporary directories. Read-only commands take no lock.
+- `--dry-run` writes no harness config, credential or tombstone and wins over `--apply` on the same line. `update --dry-run` does run `git fetch` (and updates Git's remote-tracking data); it does not move the checked-out branch.
 
 ## Exit codes
 
@@ -330,11 +334,11 @@ Every line says which file, what changed, and — when something was skipped —
 
 ## Known limits
 
-- OpenAI-shaped probes: OpenCode and Hermes entries are always written as OpenAI-compatible providers, so an Anthropic-only or Gemini endpoint gets a working dsh route (`api: anthropic-messages` / `api: google-generative-ai`) but not a working OpenCode/Hermes one — those need the vendor's own provider package.
+- OpenCode and Hermes entries created by `add` use an OpenAI-compatible package. Endpoints that answer only Anthropic or Gemini listings are registered only in dsh.
 - dsh `maxTokens` is never written; dsh's default (32768) applies.
 - Hermes offline catalogs carry context lengths only, because that is the only per-model field Hermes reads from configuration.
-- Only llama.cpp, LM Studio, Unsloth UI, OpenAI-compatible servers, Anthropic Messages and Gemini listings are detected; anything else is registered by base URL and refreshed from `/v1/models`.
-- `migrate` converts an entry only when every field has a native equivalent; a model-level `options`, `interleaved`, `status` or another legacy field with no native mapping leaves that provider legacy (reported with the reason). A field neither schema defines (`think`, for example) is dropped with a note, because OpenCode's v1 decoder ignores it and its own migration drops it. `id` becomes `modelID`, `attachment` adds `image` to `capabilities.input`, and `temperature`/`reasoning`/`tool_call` become `capabilities.*`.
+- A server must expose a recognized model listing to be registered. A health check or an HTML response with status 200 is not sufficient.
+- `migrate` leaves a provider in legacy form when a setting cannot be mapped, for example `interleaved` or a malformed variant. Supported model settings, variants and aliases are translated; unknown model fields such as `think` are dropped with a note.
 
 ## Troubleshooting
 
@@ -342,12 +346,12 @@ Every line says which file, what changed, and — when something was skipped —
 | --- | --- |
 | `command not found` after install | `PATH` does not contain `$(npm prefix -g)/bin`. |
 | `no <file>` / `not found — skipped` | That harness is not installed here; the other targets still ran. |
-| `no config file — OpenCode runs on its built-in models` | OpenCode is installed but has no `opencode.jsonc` (a fresh 2.x install needs none). There is nothing to sync; `provider-sync add <id> <baseURL>` creates the config. |
+| `no config file — OpenCode runs on its built-in models` | There are no file-declared providers to refresh. `add` can create the config, as can `sync --apply` when another harness has a provider to import. |
 | `sync --apply` says `APPLIED` but the models do not change | On versions before 1.3.1 a symlinked config was replaced by a regular file, so the real target kept the old models. Update to 1.3.1 and re-run; `readlink ~/.hermes/config.yaml` shows whether the config is a link. |
-| `OFFLINE (…) — skipped` | The server is unreachable. Nothing was written for it. |
+| `OFFLINE (…) — skipped` | That server could not be queried. Its live catalog was not reconciled; mesh can still report additions based on cached models from another harness. |
 | `AUTH 401 — …` | The key for that server is missing, unreadable or rejected. The message says which. |
 | `skipped — <reason>` | provider-sync will not rewrite that shape; the reason names what it found. Fix it by hand — do not force it. |
-| `VALIDATION ERRORS` after a write | The config OpenCode would read is invalid; the exit code is non-zero and the backup is kept. |
+| OpenCode validation error | Read the named provider, model and field. A change that introduces a validation error is refused before replacing the config. |
 | `update` says `not a git checkout` | This copy was installed without a clone (archive, package); update it the way you installed it, or reinstall with `git clone … && npm link`. |
 | `update` says `working tree has uncommitted changes` | Commit or stash your edits — update never overwrites local work. |
 | `update` says `diverged` | The branch has both local and upstream commits; run `git pull --rebase` (or merge) yourself, then `provider-sync update`. |
@@ -356,7 +360,7 @@ Every line says which file, what changed, and — when something was skipped —
 ## Development
 
 ```sh
-npm test        # 390 tests, no network access beyond localhost fixtures
+npm test        # uses temporary homes and local test servers
 ```
 
 Pure ESM, zero dependencies, tests run in-process and through the real CLI with a temporary `$HOME`. CI covers Node 18 and 22 on Linux, macOS and Windows.

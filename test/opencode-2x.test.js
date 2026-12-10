@@ -6,7 +6,7 @@
 // write a second entry for the same id.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
@@ -17,7 +17,16 @@ const homes = [];
 
 before(async () => {
   server = http.createServer((q, s) => {
-    if (q.url === "/v1/models") {
+    if (q.url === "/bad/v1/models") {
+      s.setHeader("content-type", "application/json");
+      s.end(JSON.stringify({ data: [{ id: "invalid", architecture: { input_modalities: ["text", 7] } }] }));
+    } else if (q.url === "/private/v1/models") {
+      s.writeHead(401);
+      s.end("{}");
+    } else if (q.url === "/unknown/v1/models") {
+      s.setHeader("content-type", "application/json");
+      s.end(JSON.stringify({ data: [{ id: "mm-1" }] }));
+    } else if (q.url === "/v1/models") {
       s.setHeader("content-type", "application/json");
       s.end(JSON.stringify({ data: [
         { id: "mm-1", context_length: 4096 },
@@ -149,6 +158,135 @@ test("sync --apply updates the 2.x entry in place and reads its settings.baseURL
   assert.equal(p.models["mm-2"].limit.context, 8192);
 });
 
+const modelShapes = [["providers", "modelID", "settings"], ["provider", "id", "options"]];
+for (const [section, field, settings] of modelShapes) {
+  test(`${section}: add and sync preserve every local alias and its overrides without adding the wire ID`, async () => {
+    const cfg = {
+      model: "mm/coding",
+      [section]: { mm: { [settings]: { baseURL: url }, models: {
+        coding: { [field]: "mm-1", name: "Coding", headers: { "X-Tier": "fast" } },
+        review: { [field]: "mm-1", name: "Review", limit: { context: 2048, output: 64 } },
+      } } },
+    };
+    const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify(cfg) });
+    await runCliAsyncP(home, ["sync", "--apply", "--target", "opencode"]);
+    for (const command of [null, ["add", "mm", url, "--target", "opencode"]]) {
+      if (command) await runCliAsyncP(home, command);
+      const after = readCfg(home);
+      const models = after[section].mm.models;
+      assert.deepEqual(Object.keys(models).sort(), ["coding", "mm-2", "review"]);
+      assert.equal(after.model, "mm/coding");
+      assert.equal(models.coding[field], "mm-1");
+      assert.deepEqual(models.coding.headers, { "X-Tier": "fast" });
+      assert.equal(models.review.name, "Review");
+      assert.equal(models.review[field], "mm-1");
+      assert.equal(models.review.limit.context, 4096);
+      assert.equal(models.review.limit.output, 64);
+    }
+  });
+}
+
+test("a local alias retains its own backend even if its key is also a listed server model", async () => {
+  const cfg = { providers: { mm: { settings: { baseURL: url }, models: {
+    "mm-1": { modelID: "mm-2", name: "Deployment", limit: { output: 128 } },
+  } } } };
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify(cfg) });
+  await runCliAsyncP(home, ["sync", "--apply", "--target", "opencode"]);
+  const models = readCfg(home).providers.mm.models;
+  assert.deepEqual(Object.keys(models), ["mm-1"]);
+  assert.equal(models["mm-1"].limit.context, 8192);
+  assert.equal(models["mm-1"].modelID, "mm-2");
+});
+
+test("a known alias with an unreported context is not treated as a brand-new model", async () => {
+  const base = url.replace("/v1", "/unknown/v1");
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify({ providers: {
+    mm: { settings: { baseURL: base }, models: { coding: { modelID: "mm-1", limit: { context: 1234 } } } },
+  } }) });
+  const log = await runCliAsyncP(home, ["sync", "--provider", "mm"]);
+  assert.doesNotMatch(log, /ctx .*guess|will prompt/);
+});
+
+for (const [section, field, settings] of modelShapes) {
+  test(`${section}: interactive set-ctx updates the alias for its wire model and keeps the remaining limits`, async () => {
+    const base = url.replace("/v1", "/unknown/v1");
+    const cfg = { [section]: { mm: { [settings]: { baseURL: base }, models: {
+      coding: { [field]: "mm-1", limit: { context: 1234, input: 800, output: 64 } },
+    } } } };
+    // Give the child the TTY flag that enables the prompt; send its answer over stdin.
+    const home = homeWith({
+      ".config/opencode/opencode.jsonc": JSON.stringify(cfg),
+      "tty.cjs": 'Object.defineProperty(process.stdin, "isTTY", { value: true });',
+    });
+    const result = runCliAsync(process.execPath, ["-r", path.join(home, "tty.cjs"), CLI, "set-ctx", "mm"], { env: hermeticEnv(home) });
+    result.child.stdin.end("8192\n");
+    const { stdout } = await result;
+    assert.match(stdout, /updated 1 ctx/);
+    assert.deepEqual(readCfg(home)[section].mm.models.coding.limit, { context: 8192, input: 800, output: 64 });
+  });
+}
+
+for (const [source, expected] of [["no endpoint", /mm.*no baseURL/i], ["rejected credential", /rejected.*key.*401/i]]) {
+  test(`set-ctx reports ${source} without changing the OpenCode route`, async () => {
+    const settings = source === "no endpoint" ? {} : { baseURL: url.replace("/v1", "/private/v1"), apiKey: "fixture" };
+    const cfg = { providers: { mm: { settings, models: { m: {} } } } };
+    const home = homeWith({
+      ".config/opencode/opencode.jsonc": JSON.stringify(cfg),
+      "tty.cjs": 'Object.defineProperty(process.stdin, "isTTY", { value: true });',
+    });
+    const result = runCliAsync(process.execPath, ["-r", path.join(home, "tty.cjs"), CLI, "set-ctx", "mm"], { env: hermeticEnv(home) });
+    result.child.stdin.end();
+    await assert.rejects(result, (error) => error.code === 1 && expected.test(error.stderr));
+    assert.deepEqual(readCfg(home), cfg);
+  });
+}
+
+test("an offline OpenCode source shares wire IDs with harnesses that cannot represent its aliases", async () => {
+  const base = "http://127.0.0.1:1/v1";
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify({ providers: {
+    mm: { package: NATIVE_PKG, settings: { baseURL: base }, models: {
+      quick: { modelID: "server-id" }, coding: { modelID: "server-id" },
+    } },
+  } }), ".hermes/config.yaml": "providers:\n" });
+  await runCliAsyncP(home, ["sync", "--apply", "--target", "hermes"]);
+  const text = readFileSync(path.join(home, ".hermes/config.yaml"), "utf8");
+  assert.match(text, /server-id/);
+  assert.doesNotMatch(text, /quick|coding/);
+});
+
+for (const cmd of ["add", "sync"]) {
+  test(`${cmd} rejects invalid generated capabilities before touching the OpenCode file`, async () => {
+    const base = url.replace("/v1", "/bad/v1");
+    const text = JSON.stringify({ providers: { mm: { settings: { baseURL: base }, models: {} } } });
+    const home = homeWith({ ".config/opencode/opencode.jsonc": text });
+    const args = cmd === "sync" ? ["sync", "--apply", "--provider", "mm"] : ["add", "mm", base, "--target", "opencode"];
+    await assert.rejects(runCliAsyncP(home, args), { code: 1 });
+    const dir = path.join(home, ".config/opencode");
+    assert.equal(readFileSync(path.join(dir, "opencode.jsonc"), "utf8"), text);
+    assert.deepEqual(readdirSync(dir), ["opencode.jsonc"]);
+  });
+}
+
+test("an unrelated pre-existing validation error does not block a valid update", async () => {
+  const broken = { models: { m: { modalities: { input: 12 } } } };
+  const cfg = { provider: { unrelated: broken }, providers: { mm: { settings: { baseURL: url }, models: {} } } };
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify(cfg) });
+  await runCliAsyncP(home, ["sync", "--apply", "--provider", "mm"]);
+  const after = readCfg(home);
+  assert.deepEqual(after.provider.unrelated, broken);
+  assert.ok(after.providers.mm.models["mm-1"]);
+});
+
+test("changing an already-invalid capability to a different invalid value is refused", async () => {
+  const base = url.replace("/v1", "/bad/v1");
+  const text = JSON.stringify({ providers: { mm: { settings: { baseURL: base }, models: {
+    invalid: { capabilities: { input: ["text", false] } },
+  } } } });
+  const home = homeWith({ ".config/opencode/opencode.jsonc": text });
+  await assert.rejects(runCliAsyncP(home, ["sync", "--apply", "--provider", "mm"]), { code: 1 });
+  assert.equal(readFileSync(path.join(home, ".config/opencode/opencode.jsonc"), "utf8"), text);
+});
+
 test("sync --apply backfills release dates when dates are the only drift", async () => {
   const cfg0 = JSON.stringify({
     providers: {
@@ -205,20 +343,30 @@ test("OPENCODE_CONFIG names the explicit file provider-sync reads and writes", a
   assert.match(listed, /mm \(2\.x\) 2 models/);
 });
 
-test("the config.json note appears only when OpenCode 2.x is around", async () => {
+test("a confirmed V2 install leaves a V1-only config.json alone and creates an active config on add", async () => {
   const CONFIG_JSON = '{ "provider": { "p": { "options": { "baseURL": "http://p/v1" }, "models": {} } } }\n';
   const run = (home, extraEnv) => runCliAsync(process.execPath, [CLI, "list"], { env: hermeticEnv(home, extraEnv) });
   if (process.platform === "win32") return; // spawn/env plumbing below is POSIX-only in CI
   const withDb = homeWith({
     ".config/opencode/config.json": CONFIG_JSON,
+    ".config/opencode/cli.json": "{}",
     ".local/share/opencode/opencode.db": "x",
+    ".local/share/opencode/auth.json": "{}",
   });
   const r1 = await run(withDb, { XDG_DATA_HOME: path.join(withDb, ".local/share") });
-  assert.match(r1.stderr, /config\.json is an OpenCode 1\.x config name/);
-  assert.match(flat(r1.stdout), /p 0 models http:\/\/p\/v1/);
-  const noDb = homeWith({ ".config/opencode/config.json": CONFIG_JSON });
-  const r2 = await run(noDb, { XDG_DATA_HOME: path.join(noDb, ".local/share") });
+  assert.match(r1.stdout, /opencode\.jsonc: no config file/);
+  assert.doesNotMatch(flat(r1.stdout), /p 0 models http:\/\/p\/v1/);
+  await add(withDb, ["--target", "opencode"]);
+  assert.ok(readCfg(withDb).providers.mm);
+  assert.equal(readFileSync(path.join(withDb, ".config/opencode/config.json"), "utf8"), CONFIG_JSON);
+  const v1 = homeWith({
+    ".config/opencode/config.json": CONFIG_JSON,
+    ".local/share/opencode/opencode.db": "x",
+    ".local/share/opencode/auth.json": "{}",
+  });
+  const r2 = await run(v1, { XDG_DATA_HOME: path.join(v1, ".local/share") });
   assert.doesNotMatch(r2.stderr, /1\.x config name/);
+  assert.match(flat(r2.stdout), /p 0 models http:\/\/p\/v1/);
 });
 
 test("a flag that means nothing for the command is refused with a hint", () => {
@@ -268,7 +416,7 @@ const LEGACY_MM = () => JSON.stringify({
       name: "MM",
       npm: "@ai-sdk/openai-compatible",
       options: { baseURL: "http://old/v1", apiKey: "K1", timeout: 5000 },
-      env: { MM_FLAG: "1" },
+      env: ["MM_API_KEY"],
       models: {
         "mm-1": {
           name: "MM 1",
@@ -298,13 +446,13 @@ test("migrate converts a legacy provider into the native 2.x shape", () => {
   assert.ok(cfg.providers.keep, "every legacy provider becomes native, even an empty one");
   const p = cfg.providers.mm;
   assert.equal(p.name, "MM");
-  assert.equal(p.package, NATIVE_PKG);
+  assert.equal(p.package, "aisdk:@ai-sdk/openai-compatible");
   assert.equal(p.npm, undefined);
   assert.equal(p.options, undefined);
   assert.equal(p.settings.baseURL, "http://old/v1");
   assert.equal(p.settings.apiKey, "K1");
   assert.equal(p.settings.timeout, 5000);
-  assert.deepEqual(p.env, { MM_FLAG: "1" }, "provider-level fields survive");
+  assert.deepEqual(p.env, ["MM_API_KEY"], "provider-level fields survive");
   const m1 = p.models["mm-1"];
   assert.deepEqual(m1.capabilities.input, ["text", "image"]);
   assert.deepEqual(m1.capabilities.output, ["text"]);
@@ -328,14 +476,82 @@ test("migrate without --apply reports and writes nothing", () => {
   assert.equal(readFileSync(path.join(home, ".config/opencode/opencode.jsonc"), "utf8"), before);
 });
 
+test("migrate preserves an inherited Anthropic runtime and model capabilities with a V1 endpoint override", () => {
+  const cfg = { model: "anthropic/claude", provider: {
+    anthropic: { api: url, models: { claude: { id: "claude-sonnet" } } },
+  } };
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify(cfg) });
+  migrate(home, ["--apply"]);
+  const after = readCfg(home);
+  assert.equal(after.provider, undefined);
+  assert.equal(after.model, "anthropic/claude");
+  const anthropic = after.providers.anthropic;
+  assert.equal(anthropic.package, undefined, "the catalog selects Anthropic's runtime");
+  assert.equal(anthropic.settings.baseURL, url);
+  assert.equal(anthropic.api, undefined);
+  assert.deepEqual(anthropic.models.claude, { modelID: "claude-sonnet" });
+});
+
+test("migrate preserves the effective endpoint and translates V1 request overlays and variants", () => {
+  const cfg = { provider: { mm: {
+    npm: "@ai-sdk/openai-compatible", api: "https://fallback.invalid/v1",
+    options: { baseURL: url, apiKey: "{env:MM_KEY}", headers: { "X-Gateway": "mm" },
+      body: { metadata: { gateway: true } }, setCacheKey: true },
+    models: { user: { id: "mm-1", headers: { "X-Model": "user" }, options: { reasoningEffort: "medium", top_k: 4 },
+      status: "deprecated", cost: { input: 1, output: 2, cache_read: 0.1 }, variants: {
+      low: { reasoningEffort: "low" }, high: { reasoningEffort: "high", top_k: 8 },
+    } } },
+  } } };
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify(cfg) });
+  migrate(home, ["--apply"]);
+  const after = readCfg(home);
+  assert.equal(after.provider, undefined);
+  const mm = after.providers.mm;
+  assert.deepEqual(mm.settings, { baseURL: url, apiKey: "{env:MM_KEY}" });
+  assert.deepEqual(mm.headers, { "X-Gateway": "mm" });
+  assert.deepEqual(mm.body, { metadata: { gateway: true } });
+  assert.deepEqual(mm.compatibility, { supportsPromptCacheKey: true });
+  assert.deepEqual(mm.models.user.headers, { "X-Model": "user" });
+  assert.deepEqual(mm.models.user.settings, { reasoningEffort: "medium" });
+  assert.deepEqual(mm.models.user.body, { top_k: 4 });
+  assert.equal(mm.models.user.disabled, true);
+  assert.deepEqual(mm.models.user.cost, { input: 1, output: 2, cache: { read: 0.1 } });
+  assert.deepEqual(mm.models.user.variants, [
+    { id: "low", settings: { reasoningEffort: "low" } },
+    { id: "high", settings: { reasoningEffort: "high" }, body: { top_k: 8 } },
+  ]);
+});
+
+test("migrate leaves untranslatable providers intact while converting a valid sibling", () => {
+  const bad = {
+    headers: { options: { headers: { "X-Invalid": ["a"] } } },
+    variants: { models: { broken: { variants: { high: "wrong shape" } } } },
+    filtered: { whitelist: ["custom"] },
+    conflictingInput: { models: { m: { attachment: false, modalities: { input: ["text", "image"] } } } },
+    timeout: { options: { timeout: "no-timeout" } },
+    transport: { options: { transport: "sse" } },
+    encoding: { models: { m: { variants: { fast: { encoding: {} } } } } },
+    badDate: { models: { m: { release_date: "soon" } } },
+    "google-vertex-anthropic": { models: { m: {} } },
+  };
+  const home = homeWith({ ".config/opencode/opencode.jsonc": JSON.stringify({
+    provider: { ...bad, good: { name: "keep me" } },
+  }) });
+  const log = migrate(home, ["--apply"]);
+  const cfg = readCfg(home);
+  assert.deepEqual(cfg.provider, bad);
+  assert.deepEqual(Object.keys(cfg.providers), ["good"]);
+  for (const id of Object.keys(bad)) assert.match(log, new RegExp(`${id}: skipped`));
+});
+
 test("migrate skips an entry it cannot convert without losing a field", () => {
   const cfg0 = JSON.stringify({
     provider: { bad: { npm: "@ai-sdk/openai-compatible", options: { baseURL: "http://bad/v1" },
-      models: { m: { options: { reasoningEffort: "high" } } } } },
+      models: { m: { interleaved: true } } } },
   }, null, 2) + "\n";
   const home = homeWith({ ".config/opencode/opencode.jsonc": cfg0 });
   const out = migrate(home, ["--apply"]);
-  assert.match(out, /bad: skipped — .*options/);
+  assert.match(out, /bad: skipped — .*interleaved/);
   const cfg = readCfg(home);
   assert.ok(cfg.provider.bad, "the legacy entry stays");
   assert.equal(cfg.providers, undefined);

@@ -11,8 +11,8 @@ import { runCliAsyncP, flat } from "./helpers.js";
 
 let server, base;
 let hits = {};
+let listing = { data: [{ id: "u-1", context_length: 32768 }] };
 const homes = [];
-const MODELS = [{ id: "u-1", context_length: 32768 }];
 
 before(async () => {
   server = http.createServer((q, s) => {
@@ -22,7 +22,7 @@ before(async () => {
     if (q.url === "/unsloth/openapi.json") return json({ info: { title: "Unsloth UI mock" } });
     if (q.url === "/unsloth/api/auth/login") return json({ access_token: "login-token" });
     if (q.url === "/unsloth/api/auth/api-keys") return json({ api_key: "created-key" });
-    if (q.url === "/unsloth/v1/models" || q.url === "/plain/v1/models") return json({ data: MODELS });
+    if (q.url === "/unsloth/v1/models" || q.url === "/plain/v1/models") return json(listing);
     s.statusCode = 404;
     s.end("{}");
   });
@@ -101,4 +101,26 @@ test("--dry-run with a pair uses a temporary token and creates no key", async ()
   assert.equal(hits["/unsloth/api/auth/login"], 1);
   assert.equal(hits["/unsloth/api/auth/api-keys"], undefined, "no persistent key in a dry run");
   assert.equal(readFileSync(path.join(home, ".config/opencode/opencode.jsonc"), "utf8"), OC_CFG);
+});
+
+test("an Unsloth login only probes when --key-env explicitly requests an env reference", async () => {
+  hits = {};
+  const home = ocHome();
+  await runCliAsyncP(home, ["add", "mm", `${base}/unsloth/v1`, "--username", "u", "--password", "p",
+    "--key-env", "PS_TEST_NEW_REF", "--target", "opencode"], { PS_TEST_NEW_REF: "" });
+  assert.equal(cfgIn(home).provider.mm.options.apiKey, "{env:PS_TEST_NEW_REF}");
+  assert.equal(hits["/unsloth/api/auth/api-keys"], undefined);
+});
+
+test("an incomplete Unsloth listing does not mint a persistent key", async () => {
+  hits = {};
+  const home = ocHome();
+  const original = listing;
+  listing = {};
+  try {
+    await assert.rejects(() => runCliAsyncP(home, ["add", "mm", `${base}/unsloth/v1`, "--username", "u", "--password", "p",
+      "--target", "opencode"]), /listing/);
+    assert.equal(hits["/unsloth/api/auth/api-keys"], undefined);
+    assert.equal(readFileSync(path.join(home, ".config/opencode/opencode.jsonc"), "utf8"), OC_CFG);
+  } finally { listing = original; }
 });

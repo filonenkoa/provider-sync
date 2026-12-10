@@ -34,12 +34,21 @@ test("overwrites an existing file in place", () => {
   assert.deepEqual(readdirSync(dir), ["c.json"]);
 });
 
+test("an atomic replacement preserves private modes, including through a symlink", { skip: process.platform === "win32" }, () => {
+  const f = path.join(dir, "config.json");
+  writeFileSync(f, "old", { mode: 0o600 });
+  const link = path.join(dir, "link");
+  symlinkSync(f, link);
+  atomicWrite(link, "new");
+  assert.equal(lstatSync(f).mode & 0o777, 0o600);
+});
+
 test("a write that fails leaves the previous file intact", () => {
   // a directory where the temp file should go makes openSync fail
   const f = path.join(dir, "c.json");
   writeFileSync(f, "previous\n");
   mkdirSync(f + ".tmp-provider-sync");
-  assert.throws(() => atomicWrite(f, "new\n"), /EISDIR|EACCES|EPERM/);
+  assert.throws(() => atomicWrite(f, "new\n"), /EEXIST|EISDIR|EACCES|EPERM/);
   assert.equal(readFileSync(f, "utf8"), "previous\n", "original content survived");
   assert.ok(existsSync(f), "target file still there");
 });

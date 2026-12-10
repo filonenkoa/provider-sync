@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { runCli, flat } from "./helpers.js";
+import { hermeticEnv, runCli, flat } from "./helpers.js";
 
 const made = [];
 
@@ -99,6 +99,15 @@ test("an invalid --target is refused", () => {
 test("an empty opencode provider section says so instead of printing nothing", () => {
   const out = list(homeWith({ ".config/opencode/opencode.jsonc": '{\n  "provider": {}\n}\n' }));
   assert.match(out, /\(no providers\)/);
+});
+
+test("list identifies the selected config file as its scope when OpenCode layers several files", () => {
+  const home = homeWith({ ".config/opencode/opencode.jsonc": OC_CFG, "other.jsonc": '{"model":"p1/m"}' });
+  const out = runCli(home, ["list", "--target=opencode"], {
+    env: hermeticEnv(home, { OPENCODE_CONFIG: path.join(home, "other.jsonc") }),
+  });
+  assert.match(out, /other\.jsonc.*this file only/);
+  assert.doesNotMatch(out, /p1\s+\d+ models/);
 });
 
 test("a hermes config without custom_providers says so", () => {

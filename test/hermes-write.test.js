@@ -288,3 +288,240 @@ test("a canonical entry in the legacy list keeps its api/default_model spelling"
   assert.doesNotMatch(out, /base_url:|^\s+model:/m);
   assert.match(out, / {6}- old\n {6}- new\n/);
 });
+
+const update = (overrides = {}) => hermesUpsert({
+  name: "server", keyName: "server", base: "http://new/v1", model: "tiny", models: MODELS, ...overrides,
+});
+
+test("add expands the existing empty root providers mapping in place", () => {
+  write("model:\n  default: untouched\nproviders: {}  # routes\nother: value\n");
+  assert.equal(update().status, "created");
+  const out = read();
+  assert.equal((out.match(/^providers:/gm) || []).length, 1);
+  assert.match(out, /^model:\n  default: untouched\nproviders:  # routes\n  server:\n/);
+  assert.ok(out.endsWith("other: value\n"));
+});
+
+test("add reuses an empty legacy list and refuses a nonempty inline list", () => {
+  write("custom_providers: []  # routes\nmodel:\n  provider: untouched\n");
+  assert.equal(update().form, "list");
+  assert.match(read(), /^custom_providers:  # routes\n  - name: server/);
+  assert.ok(read().endsWith("model:\n  provider: untouched\n"));
+  const inline = "custom_providers: [{name: server, base_url: http://old/v1}]\n";
+  write(inline);
+  assert.equal(update().status, "layout");
+  assert.equal(read(), inline);
+});
+
+test("an inline nonempty providers mapping refuses append in the preview and the write", () => {
+  const doc = "providers: {existing: {api: http://old/v1}}\nmodel:\n  default: untouched\n";
+  write(doc);
+  for (const dryRun of [true, false]) {
+    const r = update({ dryRun });
+    assert.equal(r.status, "layout");
+    assert.match(r.why, /providers:/);
+    assert.equal(read(), doc);
+  }
+});
+
+test("a previous duplicate providers header is refused instead of writing to a shadowed mapping", () => {
+  const doc = "providers: {}\nmodel:\n  default: untouched\nproviders:\n  existing:\n    api: http://old/v1\n";
+  write(doc);
+  for (const dryRun of [true, false]) {
+    assert.equal(update({ dryRun }).status, "layout");
+    assert.equal(read(), doc);
+  }
+});
+
+test("add reuses a moved provider by id and keeps each surface's endpoint spelling and unmanaged fields", () => {
+  const unmanaged = "    capabilities:\n      tools: true\n    free_only: false\n";
+  write(`model:\n  default: untouched\nproviders:\n  server:\n    name: My route\n    url: http://old/v1\n${unmanaged}`
+    + "custom_providers:\n- base_url: http://old/v1\n  name: server\n  discover_models: false\n");
+  assert.equal(update({ dryRun: true }).status, "updated");
+  assert.equal(update().status, "updated");
+  const out = read();
+  assert.equal((out.match(/^  server:$/gm) || []).length, 1);
+  assert.ok(out.startsWith("model:\n  default: untouched\nproviders:\n  server:\n    name: My route\n    url: http://new/v1\n"));
+  assert.ok(out.includes(unmanaged));
+  assert.ok(out.includes("- base_url: http://new/v1\n"));
+  assert.ok(out.includes("  discover_models: false\n"));
+  assert.doesNotMatch(out, /http:\/\/old/);
+});
+
+test("a moved provider cannot bypass a disabled or flow-style entry with the same id", () => {
+  for (const [status, doc] of [
+    ["disabled", "providers:\n  server:\n    api: http://old/v1\n    enabled: false # do not modify\n"],
+    ["flow", "custom_providers:\n- {name: server, base_url: http://old/v1}\n"],
+  ]) {
+    write(doc);
+    for (const dryRun of [true, false]) {
+      assert.equal(update({ dryRun }).status, status);
+      assert.equal(read(), doc);
+    }
+  }
+});
+
+test("an empty provider entry can acquire fields without a duplicate key or a dangling inline mapping", () => {
+  write("providers:\n  server: {}\n");
+  assert.equal(update().status, "updated");
+  const out = read();
+  assert.equal((out.match(/^  server:/gm) || []).length, 1);
+  assert.match(out, /^providers:\n  server:\n/);
+  assert.equal(parseHermesProviders(out).entries[0].base_url, "http://new/v1");
+});
+
+test("replacing indentless model rows leaves no stale items and preserves adjacent provider fields", () => {
+  const rows = "models:\n    - id: stale\n      context_length: 128\n    - other\n    models_discovered: false\n";
+  write(`providers:\n  server:\n    api: http://new/v1\n    ${rows}    free_only: true\n`
+    + `custom_providers:\n  - name: legacy\n    base_url: http://new/v1\n    ${rows}    discover_models: false\n`);
+  assert.equal(update({ model: "@cf/test", models: [{ id: "@cf/test", ctx: 512 }] }).status, "updated");
+  const out = read();
+  assert.doesNotMatch(out, /stale|other/);
+  const newRows = 'models:\n    - id: "@cf/test"\n      context_length: 512\n    models_discovered: true\n';
+  assert.ok(out.includes(newRows + "    free_only: true\n"));
+  assert.ok(out.includes(newRows + "    discover_models: false\n"));
+});
+
+test("emptying a catalog emits an empty collection of its own shape instead of YAML null", () => {
+  for (const [header, models, empty] of [
+    ["providers:\n  server:\n    api:", "\n      - old", "[]"],
+    ["custom_providers:\n  - name: server\n    base_url:", "\n      old: {}", "{}"],
+    ["providers:\n  server:\n    api:", " []", "[]"],
+    ["custom_providers:\n  - name: server\n    base_url:", " {}", "{}"],
+  ]) {
+    write(`${header} http://new/v1\n    models:${models}\n`);
+    assert.equal(update({ model: null, models: [] }).status, "updated");
+    assert.ok(read().includes(`    models: ${empty}\n`));
+  }
+});
+
+test("new entries with no visible models get an empty mapping on both surfaces", () => {
+  for (const doc of ["providers:\n", "custom_providers:\n"]) {
+    write(doc);
+    assert.equal(update({ model: null, models: [] }).status, "created");
+    assert.match(read(), /^    models: \{\}$/m);
+  }
+});
+
+test("add retains each cached context where the incoming catalog has none", () => {
+  write("providers:\n  server:\n    api: http://new/v1\n    models:\n      tiny: {context_length: 8192}\n"
+    + "custom_providers:\n- name: legacy\n  api: http://new/v1\n  models:\n    - id: tiny\n      context_length: 512\n");
+  assert.equal(update().status, "updated");
+  assert.deepEqual(parseHermesProviders(read()).entries[0].models.map((m) => m.ctx), [262144, 8192]);
+  assert.deepEqual(parseHermes(read()).entries[0].models.map((m) => m.ctx), [262144, 512]);
+});
+
+test("updating dash-line fields in place keeps their comments and produces exactly one key", () => {
+  for (const [field, before, after] of [
+    ["default_model", '"old # model"', "tiny"], ["api_key", "old-key", "new-key"], ["models_discovered", "false", "true"],
+  ]) {
+    write(`custom_providers:\n- ${field}: ${before}  # note\n  api: http://new/v1\n  name: server\n  models: {}\n`);
+    assert.equal(update({ key: "new-key" }).status, "updated");
+    const out = read();
+    assert.ok(out.includes(`- ${field}: ${after}  # note\n`));
+    assert.equal((out.match(new RegExp(`^(?:- |  )${field}:`, "gm")) || []).length, 1);
+  }
+});
+
+test("a dry-run add reports the same refusal as a write for either unsupported list layout", () => {
+  for (const [doc, status] of [
+    ["custom_providers:\n- opaque: 1\n  other: 2\n", "unparsed"],
+    ["custom_providers:\n-   name: different\n    api: http://old/v1\n", "layout"],
+  ]) {
+    write(doc);
+    const preview = update({ dryRun: true });
+    assert.equal(preview.status, status);
+    assert.deepEqual(update(), preview);
+    assert.equal(read(), doc);
+  }
+});
+
+test("add refuses an unreadable provider's id even when the legacy list is usable", () => {
+  const doc = "providers:\n  server: {api: http://old/v1}\ncustom_providers:\n- name: different\n  api: http://other/v1\n";
+  write(doc);
+  for (const dryRun of [true, false]) {
+    assert.equal(update({ dryRun }).status, "unparsed");
+    assert.equal(read(), doc);
+  }
+});
+
+test("add refuses a legacy inline model catalog instead of inserting a duplicate models field", () => {
+  const doc = "custom_providers:\n- name: server\n  api: http://new/v1\n  models: {tiny: {context_length: 4096}}\n";
+  write(doc);
+  for (const dryRun of [true, false]) {
+    const r = update({ dryRun });
+    assert.equal(r.status, "unparsed");
+    assert.equal(read(), doc);
+  }
+});
+
+test("cached context in a four-space PyYAML model mapping survives an add without live context", () => {
+  write("providers:\n    server:\n        api: http://new/v1\n        models:\n"
+    + "            tiny:\n                context_length: 4096 # local fallback\n");
+  assert.equal(update().status, "updated");
+  assert.match(read(), /            tiny:\n                context_length: 4096\n/);
+});
+
+test("a clean legacy list does not let add bypass an opaque root providers mapping", () => {
+  const doc = "providers: {server: {api: http://old/v1, enabled: false}}\ncustom_providers:\n";
+  write(doc);
+  for (const dryRun of [true, false]) {
+    assert.equal(update({ dryRun }).status, "layout");
+    assert.equal(read(), doc);
+  }
+});
+
+test("a read-only copy at the same endpoint does not prevent updating a writable sibling", () => {
+  const locked = "- {name: locked, base_url: http://new/v1, models: {old: {}}}\n";
+  write("custom_providers:\n" + locked + "- name: server\n  base_url: http://new/v1\n  models: {}\n");
+  assert.equal(update({ dryRun: true }).status, "updated");
+  assert.equal(update().status, "updated");
+  assert.ok(read().startsWith("custom_providers:\n" + locked));
+  assert.deepEqual(parseHermes(read()).entries[1].models.map((m) => m.id), ["IY/Qwen3.8-27B-262Kctx", "tiny"]);
+});
+
+test("a comment between indentless legacy model rows refuses the whole catalog edit", () => {
+  for (const indent of ["", "  ", "    "]) {
+    const doc = "custom_providers:\n- name: server\n  api: http://new/v1\n  models:\n"
+      + `  - keep\n${indent}# keep this note\n  - id: tiny\n    context_length: 8192\n  free_only: true\n`;
+    write(doc);
+    for (const dryRun of [true, false]) {
+      const result = update({ dryRun });
+      assert.equal(result.status, "unparsed");
+      assert.match(result.why, /comment/);
+      assert.equal(read(), doc);
+    }
+  }
+});
+
+test("fields beyond a provider-header-aligned comment are updated in place", () => {
+  const tail = "# next section\nother: value\n";
+  write("custom_providers:\n- name: server\n  api: http://new/v1\n# route settings\n"
+    + "  model: old\n  models: {}\n  models_discovered: false\n" + tail);
+  assert.equal(update().status, "updated");
+  const out = read();
+  assert.match(out, /# route settings\n  model: tiny\n  models:\n/);
+  assert.equal((out.match(/^  model:/gm) || []).length, 1);
+  assert.equal((out.match(/^  models_discovered: true$/gm) || []).length, 1);
+  assert.ok(out.endsWith(tail));
+});
+
+test("an ambiguous legacy name cannot move multiple endpoints", () => {
+  const doc = "custom_providers:\n- name: Personal\n  api: http://west/v1\n- name: Personal\n  api: http://east/v1\n";
+  write(doc);
+  for (const keyName of ["Personal", "src"]) {
+    const result = update({ keyName, name: "Personal" });
+    assert.equal(result.status, "layout");
+    assert.match(result.why, /different (?:URLs|endpoints)/);
+    assert.equal(read(), doc);
+  }
+});
+
+test("PyYAML-escaped model ids keep their cached contexts when add has no live context", () => {
+  write('providers:\n  server:\n    api: http://new/v1\n    models:\n      "caf\\xE9": {context_length: 8192}\n'
+    + 'custom_providers:\n- name: server\n  api: http://new/v1\n  models:\n  - id: "caf\\xE9"\n    context_length: 512\n');
+  assert.equal(update({ model: "café", models: [{ id: "café", ctx: null }] }).status, "updated");
+  const out = read();
+  assert.match(out, /      "café":\n        context_length: 8192\n/);
+  assert.match(out, /  - id: "café"\n    context_length: 512\n/);
+});

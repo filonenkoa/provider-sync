@@ -38,6 +38,19 @@ test("removes trailing commas before closers, across newlines", () => {
   assert.deepEqual(parse(src), { a: [1, 2], b: 3 });
 });
 
+test("comments between a trailing comma and its closer leave quoted commas untouched", () => {
+  const { text, hadComments } = parseJsonc(`{
+    "values": ["a, /* keep */ ]", "b, // }", /* ] fake closer */ // more\r],
+    /* between members */ "path": "https://a/b", // final member
+  }`);
+  assert.equal(hadComments, true);
+  assert.deepEqual(JSON.parse(text), { values: ["a, /* keep */ ]", "b, // }"], path: "https://a/b" });
+});
+
+test("a comment separates JSON tokens instead of joining digits into a new number", () => {
+  assert.throws(() => parse('{"n":1/* gap */2}'), SyntaxError);
+});
+
 test("a comma at end of file is left alone (invalid json stays invalid)", () => {
   const { text } = parseJsonc('{"a":1},\n');
   assert.equal(text, '{"a":1},\n');

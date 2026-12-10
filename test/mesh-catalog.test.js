@@ -90,6 +90,27 @@ test("a live server is the truth for additions", () => {
   assert.equal(p.added[1].from, "server");
 });
 
+test("sparse live metadata inherits the matching cached model's release date while keeping explicit live fields", () => {
+  const cached = { id: "m", ctx: 8192, input: ["text", "image"], releaseDate: "2026-03-05" };
+  const [g] = groupSources([src("opencode", "local", base, [cached])]);
+  const p = planTarget(g, {
+    target: "opencode",
+    probe: { status: "ok", models: [{ id: "m", ctx: 4096, input: ["text"] }, { id: "new" }] },
+    state: emptyState(),
+  });
+  assert.deepEqual(p.added[0], { id: "m", ctx: 4096, input: ["text"], releaseDate: "2026-03-05", from: "server" });
+  assert.equal(p.added[1].releaseDate ?? null, null);
+});
+
+test("a known package cannot mask an untranslatable package on a second source", () => {
+  const [g] = groupSources([
+    src("opencode", "first", base, [], { pkg: "@ai-sdk/openai-compatible" }),
+    src("opencode", "second", base, [], { pkg: "custom-adapter" }),
+  ]);
+  assert.equal(chooseProtocol(g, "hermes").why, "unknown OpenCode package");
+  assert.equal(chooseProtocol(g, "dsh").why, "unknown OpenCode package");
+});
+
 test("an offline server falls back to the union of caches, minus tombstones", () => {
   const g = groupSources([src("hermes", "h", base, [m("m1"), m("m2")])])[0];
   const state = excludeModels(emptyState(), { target: "opencode", provider: "h", baseURL: base, models: ["m2"] });

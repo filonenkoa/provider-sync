@@ -104,6 +104,18 @@ test("settings: a flow-style providers value is refused", () => {
   assert.match(writeDshSettings(empty, { p: { models: [] } }).text, /providers:\n    p:\n/);
 });
 
+test("settings: duplicate or hidden provider sections are never mistaken for a free slot", () => {
+  for (const doc of [
+    "llm-pi-ai:\n  providers: {}\n'llm-pi-ai':\n  providers: {}\n",
+    "llm-pi-ai:\n  'providers': {}\n  providers: {}\n",
+    "llm-pi-ai:\n  <<: *base\n",
+    "llm-pi-ai:\n  providers: {}\n    lab:\n      apiKeyEnv: KEY\n",
+  ]) {
+    assert.ok(parseDshSettings(doc).error);
+    assert.throws(() => writeDshSettings(doc, { lab: { models: [] } }));
+  }
+});
+
 const PATCH = `${PATCH_HEADER.join("\n")}
 
 - id: ui-settings
@@ -169,6 +181,37 @@ test("patch: a nested llm-pi-ai inside an insert list is refused", () => {
   const doc = `- id: base\n  insert:\n    - id: llm-pi-ai\n      config:\n        providers: {}\n`;
   assert.match(parseDshPatch(doc).error, /insert: list/);
 });
+
+test("patch: a comment after a plain or quoted id stays on the original item", () => {
+  for (const id of ["llm-pi-ai", "'llm-pi-ai'", '"llm-pi-ai"']) {
+    const doc = PATCH.replace("- id: llm-pi-ai\n", `- id: ${id} # profile's "local" routes\n`);
+    const parsed = parseDshPatch(doc);
+    assert.equal(parsed.error, null);
+    assert.deepEqual(Object.keys(parsed.providers ?? {}), ["m4max"]);
+    assert.equal(writeDshPatch(doc, { ...parsed.providers, lab: { models: [] } }).text,
+      doc + "      lab:\n        models: []\n");
+  }
+});
+
+for (const [kind, doc] of [
+  ["commented duplicate item", "- id: llm-pi-ai # first\n- id: llm-pi-ai\n"],
+  ["duplicate id field", "- id: other\n  id: llm-pi-ai # effective id\n"],
+  ["duplicate config", "- id: llm-pi-ai\n  config:\n    providers: {}\n  config:\n    providers: {}\n"],
+  ["duplicate providers", "- id: llm-pi-ai\n  config:\n    providers: {}\n    providers: {}\n"],
+  ["duplicate route", "- id: llm-pi-ai\n  config:\n    providers:\n      lab:\n        apiKeyEnv: FIRST\n      lab:\n        apiKeyEnv: SECOND\n"],
+  ["flow item", "- {id: llm-pi-ai, config: {providers: {}}}\n"],
+  ["aliased id", "- id: *plugin\n"],
+  ["nested commented id", "- id: base\n  insert:\n    - name: plugin\n      id: llm-pi-ai # live\n"],
+  ["mixed empty-list marker", "[]\n- id: llm-pi-ai\n"],
+  ["continued id", "- id: llm-pi-ai\n    lab\n"],
+  ["inline providers with children", "- id: llm-pi-ai\n  config:\n    providers: {}\n      old:\n        apiKeyEnv: KEY\n"],
+  ["anchored route key", "- id: llm-pi-ai\n  config:\n    providers:\n      &owner lab:\n        apiKeyEnv: KEY\n"],
+]) {
+  test(`patch: ${kind} is refused before appending or replacing providers`, () => {
+    assert.ok(parseDshPatch(doc).error);
+    assert.throws(() => writeDshPatch(doc, { lab: { models: [] } }));
+  });
+}
 
 test("patch: comments and exotic values inside the item are refused", () => {
   const commented = PATCH.replace("  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n", "  # live\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n");
@@ -341,4 +384,37 @@ records:
 test("an inline record body is refused, not partially deleted", () => {
   assert.throws(() => deleteDshStoreRecord("records:\n  llm-pi-ai/x: {kind: grant}\n", "llm-pi-ai/x"),
     /written on one line/);
+});
+
+test("credential edits locate quoted keys and skip key-like lines inside another secret", () => {
+  const doc = "version: 1\nrefs:\n  MULTI: |\n    NESTED: literal data\n  'QUOTED_KEY': first\n";
+  assert.equal(parseDshStore(doc).refs.get("QUOTED_KEY")?.value, "first");
+  assert.equal(deleteDshStoreRef(doc, "NESTED").removed, false);
+  const added = setDshStoreRef(doc, "NESTED", "stored").text;
+  assert.match(added, /  MULTI: \|\n    NESTED: literal data\n/);
+  assert.equal(parseDshStore(added).refs.get("NESTED").value, "stored");
+  assert.doesNotMatch(deleteDshStoreRef(added, "QUOTED_KEY").text, /QUOTED_KEY/);
+});
+
+test("the last credential in a section leaves an empty mapping and surrounding comments intact", () => {
+  const doc = "version: 1\nrefs: # keys\n  KEY: value\n# sign-ins\nrecords: {}\n";
+  assert.equal(deleteDshStoreRef(doc, "KEY").text, "version: 1\nrefs: {} # keys\n# sign-ins\nrecords: {}\n");
+});
+
+test("a nested grant payload is not the record's credential dependency map", () => {
+  const doc = "version: 1\nrecords:\n  llm-pi-ai/lab:\n    kind: grant\n    payload:\n      env:\n        PRIVATE_KEY: data\n";
+  assert.deepEqual(parseDshStore(doc).records.get("llm-pi-ai/lab").env, []);
+});
+
+test("a quoted credential can have a comment that contains quotes", () => {
+  const doc = 'version: 1\nrefs:\n  KEY: "value # inside" # "account"\n';
+  assert.equal(parseDshStore(doc).refs.get("KEY").value, "value # inside");
+});
+
+test("an opaque record prevents edits without hiding a readable sibling sign-in", () => {
+  const doc = "version: 1\nrecords:\n  other-scope/other: {kind: grant}\n  llm-pi-ai/lab:\n    kind: api-key\n    key: fixture\n";
+  const parsed = parseDshStore(doc);
+  assert.equal(parsed.records.get("llm-pi-ai/lab")?.key, "fixture");
+  assert.ok(parsed.error);
+  assert.throws(() => setDshStoreRef(doc, "KEY", "value"));
 });

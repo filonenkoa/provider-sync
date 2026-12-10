@@ -84,6 +84,21 @@ test("an unknown flag is refused instead of silently ignored", () => {
   assert.equal(p(["sync", "--target", "hermes"]).flags.target, "hermes", "known flags still work");
 });
 
+test("blank harness and provider selectors cannot broaden the command to all", () => {
+  for (const flag of ["provider", "profile", "target"]) {
+    assert.equal(refused(["sync", `--${flag}=`]), true, flag);
+    assert.equal(refused(["sync", `--${flag}`, " "]), true, flag);
+  }
+});
+
+test("provider arguments cannot be empty or whitespace-only", () => {
+  const home = mkdtempSync(path.join(tmpdir(), "ps-blank-id-"));
+  try {
+    for (const [command, rest] of [["add", ["http://127.0.0.1:1/v1"]], ["remove", []], ["restore", []], ["set-ctx", []]])
+      assert.throws(() => runCli(home, [command, " ", ...rest]), /provider id.*(blank|empty)/i);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test("an empty or negative numeric flag is refused, not read as 0", () => {
   // regression: --ctx= meant "omit the limit" and --ctx -1 was dropped
   const home = mkdtempSync(path.join(tmpdir(), "ps-flags-"));

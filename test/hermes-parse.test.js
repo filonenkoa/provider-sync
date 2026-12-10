@@ -1,7 +1,7 @@
 // hermes custom_providers parsing: indentation, dashes, line endings, models blocks
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseHermes, parseHermesProviders, parseHermesConfig, renderModels, yq, deq, parseFlowMap } from "../lib/hermes-yaml.js";
+import { parseHermes, parseHermesProviders, parseHermesConfig, renderModels, yq, deq, parseFlowMap, normUrl } from "../lib/hermes-yaml.js";
 
 const STD = `model:
   default: x
@@ -181,6 +181,9 @@ test("flow entries and block entries can coexist", () => {
 test("parseFlowMap keeps nested braces and colons intact", () => {
   const pairs = parseFlowMap('{a: 1, b: {c: "x:y"}, d: "z, w"}');
   assert.deepEqual(pairs, [{ key: "a", value: "1" }, { key: "b", value: '{c: "x:y"}' }, { key: "d", value: '"z, w"' }]);
+  const label = '&note !!str "punctuation: }, comma"';
+  assert.deepEqual(parseFlowMap(`{label: ${label}, context_length: 8192}`),
+    [{ key: "label", value: label }, { key: "context_length", value: "8192" }]);
   assert.equal(parseFlowMap("not a map"), null);
 });
 
@@ -304,4 +307,137 @@ custom_providers:
   assert.equal(d.entries.length, 2);
   assert.equal(d.entries[0].section, "providers");
   assert.equal(d.entries[1].section, "custom_providers");
+});
+
+test("URL identity normalizes the host without merging case-sensitive routes or query values", () => {
+  for (const [url, expected] of [
+    ["HTTP://LOCALHOST:8080/v1/", "http://127.0.0.1:8080"],
+    ["http://127.0.0.1:8080///", "http://127.0.0.1:8080"],
+    ["HTTPS://Example.TEST/Tenant/localhost/v1", "https://example.test/Tenant/localhost"],
+    ["http://myLOCALHOST.example/Route/", "http://mylocalhost.example/Route"],
+    ["http://User:Pass@LOCALHOST/Api/v1/?Key=ABC/", "http://User:Pass@127.0.0.1/Api?Key=ABC/"],
+    ["http://H/Api?to=localhost/v1", "http://h/Api?to=localhost/v1"],
+    ["http://LOCALHOST:80/v1", "http://127.0.0.1"],
+    ["https://example.test:443/Tenant/v1", "https://example.test/Tenant"],
+    ["http://example.test:0443/Tenant/v1", "http://example.test:443/Tenant"],
+    [null, ""],
+  ]) assert.equal(normUrl(url), expected);
+});
+
+test("Hermes writes reserved YAML indicators, non-string scalars and line breaks as quoted strings", () => {
+  for (const id of ["@cf/model", "-", "- nested", "ends:", "two\nlines", "a\tb", "0b101", "12:34:56", "2026-03-04"]) {
+    assert.equal(yq(id), JSON.stringify(id), id);
+    assert.equal(deq(yq(id)), id);
+  }
+  for (const id of ["org/model@q4", "qwen:35b", "Model Name", "http://localhost:8080/v1"])
+    assert.equal(yq(id), id);
+});
+
+test("PyYAML indentless model sequences are read in both provider surfaces", () => {
+  const parsed = parseHermesConfig(`providers:
+  server:
+    models:
+    - context_length: 8192
+      id: '@cf/model'
+    - other
+    api: http://server/v1
+custom_providers:
+- models:
+  - id: '@cf/model'
+    context_length: 8192
+  - other
+  name: legacy
+  base_url: http://server/v1
+`);
+  assert.equal(parsed.entries.length, 2);
+  for (const e of parsed.entries) {
+    assert.equal(e.base_url, "http://server/v1");
+    assert.equal(e.modelsShape, "list");
+    assert.deepEqual(e.models.map(({ id, ctx }) => [id, ctx]), [["@cf/model", 8192], ["other", null]]);
+  }
+});
+
+test("canonical endpoint and default take precedence over aliases in block and flow entries", () => {
+  for (const [api, url, canonicalModel, expected] of [
+    ["http://api/v1", "http://url/v1", "correct", ["http://api/v1", "api", "correct", "default_model"]],
+    ["''", "http://url/v1", '""', ["http://url/v1", "url", "fallback", "model"]],
+    ["", "", "", ["http://base/v1", "base_url", "fallback", "model"]],
+    ["null", "~", "null", ["http://base/v1", "base_url", "fallback", "model"]],
+  ]) {
+    const endpoints = [`api: ${api}`, `url: ${url}`, "base_url: http://base/v1"];
+    const defaults = [`default_model: ${canonicalModel}`, "model: fallback"];
+    for (const [a, b, c] of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+      for (const [first, last] of [defaults, [...defaults].reverse()]) {
+        const fields = [endpoints[a], first, endpoints[b], last, endpoints[c]];
+        const parsed = parseHermesConfig(`providers:\n  server:\n    ${fields.join("\n    ")}\n`
+          + `custom_providers:\n- ${fields.join("\n  ")}\n- {${fields.join(", ")}}\n`);
+        assert.equal(parsed.entries.length, 3, fields.join(", "));
+        for (const e of parsed.entries)
+          assert.deepEqual([e.base_url, e.baseField, e.model, e.modelField], expected, fields.join(", "));
+      }
+    }
+  }
+});
+
+test("inline comments are distinct from literal hashes, including dash-line provider fields", () => {
+  const parsed = parseHermesConfig(`providers:
+  server:
+    api: http://server/v1#part
+    enabled: false # temporarily disabled
+    default_model: "literal # id"  # note
+custom_providers:
+- enabled: false # keep this off
+  default_model: 'it''s #1' # literal hash
+- model: plain#id # default
+  enabled: false
+`);
+  assert.deepEqual(parsed.entries.map((e) => [e.enabled, e.model]), [
+    [false, "literal # id"], [false, "it's #1"], [false, "plain#id"],
+  ]);
+  assert.equal(parsed.entries[0].base_url, "http://server/v1#part");
+});
+
+test("deq reads commented reference scalars without treating a quoted or attached hash as a comment", () => {
+  for (const [raw, value] of [
+    ["  local # selected route", "local"],
+    ['"a \\"quoted\\" # route"  # note', 'a "quoted" # route'],
+    ["'it''s #1'\t# note", "it's #1"],
+    ["org/model#tag # pinned", "org/model#tag"],
+    [" # no reference", ""],
+  ]) assert.equal(deq(raw), value);
+});
+
+test("quoted keys containing YAML punctuation remain whole in mapping and flow catalogs", () => {
+  const parsed = parseHermesConfig(`providers:
+  "route: #1":
+    models:
+      "model: {text}": {}
+custom_providers:
+- {name: legacy, api: http://server/v1, models: {"model: {text}": {}}} # read-only
+`);
+  assert.equal(parsed.entries.length, 2);
+  assert.equal(parsed.entries[0].key, "route: #1");
+  for (const e of parsed.entries) assert.deepEqual(e.models.map((m) => m.id), ["model: {text}"]);
+});
+
+test("flow lists expose raw elements for scalar reference lookup", async () => {
+  const { parseFlowList } = await import("../lib/hermes-yaml.js");
+  assert.equal(typeof parseFlowList, "function");
+  const refs = parseFlowList('["west, a", office] # c');
+  assert.deepEqual(refs, ['"west, a"', "office"]);
+  assert.deepEqual(refs.map(deq), ["west, a", "office"]);
+  assert.deepEqual(parseFlowList(`[Bob's office, 'we''st, b', {nested: ["a, b", c]}, "x # y",]`),
+    ["Bob's office", "'we''st, b'", '{nested: ["a, b", c]}', '"x # y"']);
+  assert.deepEqual(parseFlowList("[]  # no fallbacks"), []);
+  for (const text of ["{a: b}", "[a, [b}]", "['a, b]", "[a,,b]", "[a] junk", "[a # unfinished]", "[a,\nb]"])
+    assert.equal(parseFlowList(text), null, text);
+});
+
+test("deq decodes PyYAML double-quoted escapes without decoding escaped backslashes twice", () => {
+  for (const [raw, value] of [
+    [String.raw`"caf\xE9" # name`, "café"],
+    [String.raw`"\u03A9\U0001F642"`, "Ω🙂"],
+    [String.raw`"\0\a\v\e\ \N\_\L\P"`, "\0\x07\v\x1b \x85\xa0\u2028\u2029"],
+    [String.raw`"\\xE9\x22\x5C"`, '\\xE9"\\'],
+  ]) assert.equal(deq(raw), value);
 });

@@ -16,11 +16,13 @@ export function hermeticEnv(home, extra = {}) {
   const env = { ...process.env, ...extra };
   // pin every variable that can move the paths, but let a test re-set one on
   // purpose by passing it in `extra`
-  for (const k of ["OPENCODE_CONFIG_DIR", "PS_CONFIG", "OCP_CONFIG", "OPENCODE_CONFIG", "OPENCODE_DB", "DSH_HOME", "PS_STATE"])
+  for (const k of ["XDG_DATA_HOME", "XDG_STATE_HOME", "OPENCODE_CONFIG_DIR", "PS_CONFIG", "OCP_CONFIG", "OPENCODE_CONFIG", "OPENCODE_DB", "DSH_HOME", "PS_STATE"])
     if (!(k in extra)) delete env[k];
   env.HOME = home;
   env.USERPROFILE = home;
   env.XDG_CONFIG_HOME = path.join(home, ".config");
+  env.XDG_DATA_HOME = extra.XDG_DATA_HOME ?? path.join(home, ".local/share");
+  env.XDG_CACHE_HOME = extra.XDG_CACHE_HOME ?? path.join(home, ".cache");
   return env;
 }
 
@@ -29,6 +31,9 @@ export function pinHomeForImport(home) {
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   process.env.XDG_CONFIG_HOME = path.join(home, ".config");
+  process.env.XDG_DATA_HOME = path.join(home, ".local/share");
+  process.env.XDG_CACHE_HOME = path.join(home, ".cache");
+  process.env.XDG_STATE_HOME = path.join(home, ".local/state");
   delete process.env.OPENCODE_CONFIG_DIR;
   delete process.env.PS_CONFIG;
   delete process.env.OCP_CONFIG;

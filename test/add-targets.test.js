@@ -64,6 +64,7 @@ test("an installed OpenCode with no config file gets one from add", async () => 
   // OpenCode 2.x has been started but uses its built-in models, so there is no
   // opencode.jsonc — only the data directory it creates on first run.
   const home = homeWith({
+    ".config/opencode/cli.json": "{}",
     ".local/share/opencode/opencode.db": "",
     ".hermes/config.yaml": HERMES,
   });
@@ -73,8 +74,9 @@ test("an installed OpenCode with no config file gets one from add", async () => 
   assert.doesNotMatch(out, /opencode .*not installed/);
   assert.equal(existsSync(inHome(home, ".config/opencode/opencode.jsonc")), true);
   const cfg = JSON.parse(readFileSync(inHome(home, ".config/opencode/opencode.jsonc"), "utf8"));
-  assert.equal(cfg.provider.mm.options.apiKey, "K1");
-  assert.equal(cfg.provider.mm.options.baseURL, url);
+  assert.ok(cfg.providers?.mm, "a fresh V2 install uses native providers");
+  assert.equal(cfg.providers.mm.settings.apiKey, "K1");
+  assert.equal(cfg.providers.mm.settings.baseURL, url);
   assert.match(out, /hermes \S* custom_providers "mm" created/);
 });
 
@@ -128,8 +130,11 @@ test("--no-hermes keeps working and says so", async () => {
 test("add refuses to rewrite a flow-style entry instead of corrupting it", async () => {
   const line = `  - {name: Flow, base_url: "${url}", api_key: dummy, models: {old: {context_length: 128}}}`;
   const home = homeWith({ ".hermes/config.yaml": `custom_providers:\n${line}\n` });
-  const out = await add(home, ["--key", "K1", "--target", "hermes"]);
-  assert.match(out, /hermes \S* skipped — the entry for .* is written in flow style/);
+  await assert.rejects(() => add(home, ["--key", "K1", "--target", "hermes"]), (err) => {
+    assert.equal(err.code, 1);
+    assert.match(flat(err.stdout), /hermes \S* skipped — the entry for .* is written in flow style/);
+    return true;
+  });
   assert.equal(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), `custom_providers:\n${line}\n`,
     "the flow line must be byte-identical");
 });

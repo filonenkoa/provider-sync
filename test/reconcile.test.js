@@ -31,6 +31,14 @@ test("server ctx is authoritative and the change is reported", () => {
   assert.equal(r.models.m.limit.output, 8, "output is kept from the old entry");
 });
 
+for (const shape of ["native", "legacy"]) {
+  test(`${shape}: refreshing context preserves input, output and unowned limit members`, () => {
+    const models = { m: { limit: { input: 512, output: 256, context: 1000, future: { tokens: 10 } } } };
+    const result = reconcile(models, [srv("m", { ctx: 8192 })], { shape, out: 1024 });
+    assert.deepEqual(result.models.m.limit, { context: 8192, input: 512, output: 256, future: { tokens: 10 } });
+  });
+}
+
 test("preserves skipped (embeddings) models even when absent from the server list", () => {
   const r = reconcile({ emb: { name: "emb" } }, [srv("emb", { skip: true })], { out: 1024, ctxMap: {} });
   assert.deepEqual(r.added, []);

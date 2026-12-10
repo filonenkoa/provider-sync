@@ -89,3 +89,12 @@ test("normalizeState tolerates a missing or broken file instead of throwing", ()
   assert.equal(s.excluded.length, 1);
   assert.deepEqual(s.excluded[0].models, ["m", "n"]);
 });
+
+test("filtering a catalog resolves its provider identity once for all models", () => {
+  const s = excludeModels(emptyState(), { ...HERMES, models: ["m1", "m2"] });
+  let lookups = 0;
+  const query = { target: HERMES.target, provider: "alias", get baseURL() { lookups++; return HERMES.baseURL; } };
+  const catalog = Array.from({ length: 100 }, (_, i) => ({ id: `m${i}` }));
+  assert.deepEqual(filterServerModels(catalog, s, query).hidden, ["m1", "m2"]);
+  assert.ok(lookups < catalog.length, `compared provider identity ${lookups} times`);
+});

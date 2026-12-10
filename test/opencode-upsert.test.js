@@ -40,6 +40,15 @@ test("an omitted key never replaces an existing one", () => {
   assert.equal(cfg.provider.mm.options.apiKey, "OLD");
 });
 
+test("updating a provider with an inherited package does not change its runtime", () => {
+  for (const section of ["provider", "providers"]) {
+    const cfg = { [section]: { anthropic: { name: "Claude" } } };
+    upsertOpencodeProvider(cfg, { id: "anthropic", base: "http://proxy/v1", models: {} });
+    assert.equal(cfg[section].anthropic.package, undefined);
+    assert.equal(cfg[section].anthropic.npm, undefined);
+  }
+});
+
 test("an env reference is stored verbatim", () => {
   const cfg = { provider: {} };
   upsertOpencodeProvider(cfg, { id: "mm", name: "MM", base: "http://h/v1", models: {}, key: "{env:MM_KEY}" });

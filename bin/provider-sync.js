@@ -2,44 +2,38 @@
 // provider-sync — manage local model providers for OpenCode and Hermes Agent.
 // Zero dependencies, Node >= 18. Run `provider-sync help` for full documentation.
 
-import { readFileSync, writeFileSync, existsSync, renameSync, copyFileSync, mkdirSync, readdirSync, unlinkSync, openSync, closeSync, fsyncSync, realpathSync, chmodSync, lstatSync, readlinkSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, renameSync, copyFileSync, mkdirSync, readdirSync, unlinkSync, linkSync, openSync, closeSync, fsyncSync, realpathSync, fchmodSync, fstatSync, statSync, lstatSync, readlinkSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import readline from "node:readline/promises";
-import { fileURLToPath } from "node:url";
-import { detectBackend, listCredentials } from "../lib/opencode-auth.js";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { detectBackend, listCredentials, opencodeDataDir } from "../lib/opencode-auth.js";
 import { emptyState, normalizeState, excludeModels, restoreModels, dropProvider, filterServerModels, hiddenCount } from "../lib/state.js";
 import { groupSources, chooseProtocol, chooseProviderId, planTarget } from "../lib/mesh.js";
 import { updateRepo, formatVersion } from "../lib/update.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
-// config file resolution mirrors OpenCode's own discovery: PS_CONFIG override
-// (legacy: OCP_CONFIG), else the explicit file OpenCode loads after the global
-// config ($OPENCODE_CONFIG), else the first existing of opencode.jsonc /
-// opencode.json / config.json in $OPENCODE_CONFIG_DIR or
-// $XDG_CONFIG_HOME/opencode (~/.config/opencode). jsonc wins over json on both
-// 1.x and 2.x; config.json only exists on 1.x (2.x reads the first two names).
+// Manage one file: an explicit override, or the highest-priority global file.
+// OpenCode merges more layers at runtime; config.json is only a V1 global name.
 const CFG_DIR = process.env.OPENCODE_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "opencode");
-const CFG_CANDIDATES = ["opencode.jsonc", "opencode.json", "config.json"];
+const authBackend = detectBackend();
+const authInDb = authBackend.mode === "db";
+const CFG_CANDIDATES = authInDb ? ["opencode.jsonc", "opencode.json"] : ["opencode.jsonc", "opencode.json", "config.json"];
 function detectCfg() {
   const hit = CFG_CANDIDATES.find((f) => existsSync(path.join(CFG_DIR, f)));
   return path.join(CFG_DIR, hit || CFG_CANDIDATES[0]);
 }
 const CFG_ENV = process.env.PS_CONFIG || process.env.OCP_CONFIG || process.env.OPENCODE_CONFIG || null;
 export const CFG = CFG_ENV || detectCfg();
-const AUTH = path.join(os.homedir(), ".local/share/opencode/auth.json");
-// OpenCode 1.x keeps credentials in that file; 2.x keeps them in SQLite and
-// only `auth` commands can write them. Detected once, reported honestly.
-const authBackend = detectBackend();
-const authInDb = authBackend.mode === "db";
+const AUTH = path.join(opencodeDataDir(), "auth.json");
 // A fresh OpenCode 2.x install runs on the models built into the binary and
 // writes no config file, so a missing config is not a missing OpenCode. The
 // data directory (or the 1.x auth.json) is created on first run; use it to
 // tell "nothing to sync yet" apart from "not installed".
 function opencodeInstalled() {
   if (authInDb || existsSync(AUTH)) return true;
-  const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local/share");
-  return existsSync(path.join(dataHome, "opencode")) || existsSync(CFG_DIR);
+  return existsSync(opencodeDataDir()) || existsSync(CFG_DIR);
 }
 function opencodeAbsent(prefix, parens = false) {
   const shown = parens ? `(${disp(CFG)})` : disp(CFG);
@@ -90,6 +84,8 @@ export function parseArgs(argv) {
   const flags = {};
   const pos = [];
   const put = (k, v) => {
+    if (["model", "provider", "target", "profile"].includes(k) && !v.trim())
+      die(`--${k} needs a non-empty value`);
     // --model is repeatable for remove/restore; add accepts the same flag once
     if (k === "model" && flags.model !== undefined)
       flags.model = Array.isArray(flags.model) ? [...flags.model, v] : [flags.model, v];
@@ -121,37 +117,37 @@ const cmd = pos[0];
 // JSONC: strip // and /* */ comments plus trailing commas, both only outside
 // string literals — one string-aware pass so a model id like "a, }" survives
 export function parseJsonc(raw) {
-  let out = "", i = 0, hadComments = false;
+  const out = [];
+  let i = 0, comma = -1, hadComments = false;
   while (i < raw.length) {
     const c = raw[i];
-    if (c === '"') { // copy the string literal verbatim, escapes included
-      out += c; i++;
-      while (i < raw.length && raw[i] !== '"') {
-        if (raw[i] === "\\") { out += raw.slice(i, i + 2); i += 2; }
-        else { out += raw[i]; i++; }
-      }
-      if (i < raw.length) { out += raw[i]; i++; }
-      continue;
-    }
     if (c === "/" && raw[i + 1] === "/") {
       hadComments = true;
-      while (i < raw.length && raw[i] !== "\n") i++;
+      out.push(" ");
+      while (i < raw.length && raw[i] !== "\n" && raw[i] !== "\r") i++;
       continue;
     }
     if (c === "/" && raw[i + 1] === "*") {
       hadComments = true;
+      out.push(" ");
       const end = raw.indexOf("*/", i + 2);
       i = end === -1 ? raw.length : end + 2;
       continue;
     }
-    if (c === ",") { // a comma directly before a closer is not part of the data
-      let j = i + 1;
-      while (j < raw.length && /\s/.test(raw[j])) j++;
-      if (raw[j] === "}" || raw[j] === "]") { i++; continue; }
+    // Whitespace and comments can both separate a trailing comma from its closer.
+    if (comma !== -1 && (c === "}" || c === "]")) out[comma] = "";
+    if (!/\s/.test(c)) comma = c === "," ? out.length : -1;
+    if (c === '"') {
+      const start = i++;
+      while (i < raw.length && raw[i] !== '"') i += raw[i] === "\\" ? 2 : 1;
+      if (i < raw.length) i++;
+      out.push(raw.slice(start, i));
+    } else {
+      out.push(c);
+      i++;
     }
-    out += c; i++;
   }
-  return { text: out, hadComments };
+  return { text: out.join(""), hadComments };
 }
 
 // ---------- store ----------
@@ -161,18 +157,12 @@ const cfgStore = {
   hadComments: false, // the loaded file had comments, which a rewrite would drop
   warnedMulti: false, // the "several config files" note was already printed
   warnedComments: false,
-  warnedLegacyName: false, // the "config.json is a 1.x name" note was already printed
   load() {
     if (!existsSync(CFG)) die(`no ${CFG}\nadd a provider first: provider-sync add <id> <baseURL>`);
     if (!this.warnedMulti && !CFG_ENV) {
       this.warnedMulti = true;
       const present = CFG_CANDIDATES.filter((f) => existsSync(path.join(CFG_DIR, f)));
       if (present.length > 1) console.error(`note: multiple config files in ${CFG_DIR} (${present.join(", ")}); OpenCode deep-merges them — provider-sync edits ${path.basename(CFG)}`);
-    }
-    // editing a file OpenCode 2.x does not read would "work" but change nothing
-    if (!this.warnedLegacyName && !CFG_ENV && path.basename(CFG) === "config.json" && authInDb) {
-      this.warnedLegacyName = true;
-      console.error("note: config.json is an OpenCode 1.x config name — 2.x reads opencode.json / opencode.jsonc and will ignore edits made here");
     }
     const { text, hadComments } = parseJsonc(readFileSync(CFG, "utf8"));
     this.hadComments = hadComments;
@@ -203,7 +193,7 @@ export function providerShape(cfg, id) {
   if (legacy && typeof legacy === "object") return { shape: "legacy", entry: legacy };
   return { shape: cfg?.providers && !cfg?.provider ? "native" : "legacy", entry: null };
 }
-export const entryBaseURL = (shape, entry) => (shape === "native" ? entry?.settings?.baseURL : entry?.options?.baseURL);
+export const entryBaseURL = (shape, entry) => (shape === "native" ? entry?.settings?.baseURL : entry?.options?.baseURL || entry?.api);
 export const entryApiKey = (shape, entry) => (shape === "native" ? entry?.settings?.apiKey : entry?.options?.apiKey);
 // every provider id, legacy section first; a shadowed legacy id appears once
 // and resolves to the native entry (which is what OpenCode 2.x will use)
@@ -262,14 +252,14 @@ export function upsertOpencodeProvider(cfg, { id, name, base, models, key = null
     ? {
         ...oldProv, // preserve any user-added fields (env, canonical, headers, ...)
         name: name || oldProv.name || id,
-        package: oldProv.package || "@opencode/ai/providers/openai-compatible",
+        ...(!entry && { package: "@opencode/ai/providers/openai-compatible" }),
         settings: { ...(oldProv.settings || {}), baseURL: base },
         models,
       }
     : {
         ...oldProv, // preserve any user-added provider-level fields
         name: name || oldProv.name || id,
-        npm: oldProv.npm || "@ai-sdk/openai-compatible",
+        ...(!entry && { npm: "@ai-sdk/openai-compatible" }),
         options: { ...(oldProv.options || {}), baseURL: base },
         models,
       };
@@ -337,7 +327,7 @@ export const loadAuth = () => {
   return a;
 };
 // same, but an absent config is a fresh install rather than an error (add bootstraps it)
-const loadCfgOrEmpty = () => (existsSync(CFG) ? loadCfg() : { provider: {} });
+const loadCfgOrEmpty = () => (existsSync(CFG) ? loadCfg() : authInDb ? { providers: {} } : { provider: {} });
 
 // atomic write: backup (keep last 3), tmp file in the same dir, rename over target
 // millisecond precision: two writes in the same second must not overwrite
@@ -376,19 +366,23 @@ export function atomicWrite(file, data, mode = null) {
   const dst = writeTarget(file);
   const dir = path.dirname(dst);
   mkdirSync(dir, { recursive: true });
-  const tmp = dst + ".tmp-provider-sync";
-  let fd = null;
+  const permissions = mode ?? (existsSync(dst) ? lstatSync(dst).mode & 0o777 : 0o600);
+  let tmp = dst + ".tmp-provider-sync";
+  let fd;
   try {
-    fd = openSync(tmp, "w");
-    writeFileSync(fd, data);
-    try { fsyncSync(fd); } catch {} // not every fs supports it
-  } finally {
-    if (fd !== null) closeSync(fd);
+    fd = openSync(tmp, "wx", 0o600);
+  } catch (e) {
+    // An interrupted process may have left its temporary file behind.
+    if (e.code !== "EEXIST" || !lstatSync(tmp).isFile()) throw e;
+    tmp += `-${randomUUID()}`;
+    fd = openSync(tmp, "wx", 0o600);
   }
-  // owner-only for credential stores: set the mode before the rename, so the
-  // file is never group/other-readable even for a moment
-  if (mode !== null) { try { chmodSync(tmp, mode); } catch {} }
   try {
+    try {
+      writeFileSync(fd, data);
+      fchmodSync(fd, permissions);
+      try { fsyncSync(fd); } catch {} // not every fs supports it
+    } finally { closeSync(fd); }
     renameSync(tmp, dst);
   } catch (e) {
     try { unlinkSync(tmp); } catch {}
@@ -405,6 +399,21 @@ function saveJson(file, obj) {
     try { pruneBackups(file); } catch {}
   }
   atomicWrite(file, JSON.stringify(obj, null, 2) + "\n");
+}
+
+function snapshotFile(file) {
+  const stat = statSync(file, { throwIfNoEntry: false });
+  return stat ? { text: readFileSync(file, "utf8"), mode: stat.mode & 0o777 } : null;
+}
+
+function restoreFile(file, before) {
+  const current = snapshotFile(file);
+  if (current?.text === before?.text && current?.mode === before?.mode) return;
+  if (before) atomicWrite(file, before.text, before.mode);
+  else unlinkSync(writeTarget(file)); // a previously dangling symlink must survive
+  const restored = snapshotFile(file);
+  if (restored?.text !== before?.text || restored?.mode !== before?.mode)
+    throw new Error(`${disp(file)} did not read back as it was`);
 }
 // tombstones: read is forgiving (a broken state file must not block syncing)
 // but never silent — losing them brings deliberately removed models back
@@ -455,13 +464,19 @@ function writeState(state) {
   }
 }
 export const saveCfg = (c) => {
+  const issues = validationIssues(c);
+  if (issues.size) {
+    const before = existsSync(CFG) ? validationIssues(loadCfg()) : new Map();
+    const added = [...issues].filter(([key]) => !before.has(key)).map(([, message]) => message);
+    if (added.length) throw new Error(`OpenCode config would not validate; nothing written:\n  ${added.join("\n  ")}`);
+    console.error(`note: ${issues.size} pre-existing OpenCode validation issue(s) left unchanged`);
+  }
   if (cfgStore.hadComments && !cfgStore.warnedComments) {
     cfgStore.warnedComments = true;
     console.error("note: comments in the config file are not preserved by provider-sync writes");
   }
   saveJson(CFG, c);
 };
-const saveAuth = (a) => saveJson(AUTH, a);
 
 // numeric flag: undefined stays undefined; empty, non-numeric or below min is
 // an error instead of silently becoming 0 (which for --ctx means "omit")
@@ -484,7 +499,7 @@ Run \`provider-sync\`, \`provider-sync help\`, \`-h\` or \`--help\` to see this 
 Files:
   config   $OPENCODE_CONFIG (an explicit config file) else the first existing
            of opencode.jsonc, opencode.json, config.json in $OPENCODE_CONFIG_DIR
-           or ~/.config/opencode — the same choice OpenCode itself makes
+           or ~/.config/opencode — only the selected file is managed
            (override with PS_CONFIG=/path/to/file; 2.x ignores config.json)
   keys     provider.<id>.options.apiKey (1.x entry) or
            providers.<id>.settings.apiKey (2.x entry) — API keys are written
@@ -522,17 +537,21 @@ Commands:
       OpenAI-compatible server.
       Upsert semantics: models missing on the server are removed, new ones
       added, server-authoritative ctx/modalities applied; configured values
-      are kept when the server reports nothing. Re-running add against a
-      moved server re-points baseURL and reconciles the model list.
+      are kept when the server omits them. Moving a credentialed route to
+      a different URL requires --key or --key-env for the new endpoint.
+      An OpenCode entry with a credential env list, custom request headers
+      or model/variant API keys needs a new id for a different endpoint.
+      On a shared OpenCode or dsh URL the named route's account takes priority.
       Every managed model gets a release date (releaseDate in the 2.x shape,
       release_date in the legacy one) so OpenCode's desktop/web model picker
       does not hide it as a 1970 model; a date older than 90 days is refreshed.
-      Key resolution: --key K > the key already in the provider entry for <id>
-      > OpenCode's own store (auth.json / database). For an
-      Unsloth UI with neither, pass --username U --password P: provider-sync logs in
+      Use --key K to store a key, or --key-env VAR to store a reference.
+      A key resolved from an environment variable or private store is used
+      only for probing. For an Unsloth UI with neither flag, pass
+      --username U --password P: provider-sync logs in
       and creates (and stores) a persistent API key named after <id>.
-      On a machine without an OpenCode config the file is created (first
-      provider bootstraps it); --dry-run writes nothing.
+      With OpenCode installed, the first provider creates the config file;
+      --dry-run writes nothing.
       Reaches every installed harness: the same provider is also created or
       updated under the providers: mapping (or the legacy custom_providers:
       list, when that is what ~/.hermes/config.yaml carries; matched by
@@ -546,8 +565,8 @@ Commands:
       one; the default is web). A new route gets api: openai-completions, or
       api: anthropic-messages when the endpoint answers that protocol's
       listing, or api: google-generative-ai when it answers Gemini's listing
-      (that route is registered only in dsh — OpenCode and Hermes cannot serve
-      it and report a skip reason). The key goes to ~/.dsh/.credentials.yaml
+      (Anthropic-only and Gemini-only routes are registered only in dsh).
+      An explicitly supplied key goes to ~/.dsh/.credentials.yaml
       as a reference (<ID>_API_KEY, like dsh's own UI); without --key the
       existing reference is kept, and a keyless server gets "dummy" so
       requests do not fail with MISSING_CREDENTIAL.
@@ -558,8 +577,8 @@ Commands:
       with only \`providers\` — a 2.x file — gets new providers in 2.x shape.
       provider-sync never writes a second entry for the same id: OpenCode 2.x
       would let the partial one shadow and break the real entry.
-      Whatever happens, the last lines report per target: what was written,
-      what was skipped, and which of the two reasons it was.
+      The summary reports what was written or skipped per target, with the
+      reason. A refused --target hermes or --target dsh add exits non-zero.
       Options:
         --name N          display name (default: existing value, else <id>)
         --key K           API key; stored into the provider entry in your
@@ -574,8 +593,8 @@ Commands:
                           becomes the entry's apiKeyEnv, and nothing is stored)
         --username U      Unsloth UI login; both flags must be passed together,
         --password P      and only an Unsloth UI server accepts the login
-        --model M         model written into the hermes entry's model:
-                          field (default: first model the server reports)
+        --model M         default_model in the Hermes provider entry (legacy
+                          model field; default: first visible server model)
         --target T        all|opencode|hermes|dsh (default all); only the
                           chosen harnesses are written
         --profile NAME    dsh profile whose cordis.patch.yml is edited
@@ -656,20 +675,22 @@ Commands:
       Remove a provider, or single models of it, from the harnesses that have
       it — OpenCode (both entry shapes), both Hermes surfaces and dsh. Without
       --apply nothing is written: the command prints what it would remove.
-      A removed *model* is recorded as a tombstone in
+      Different names in different harnesses can identify one endpoint.
+      An ambiguous match requires --target or --force. A removed *model*
+      is recorded as a tombstone in
       ~/.config/provider-sync/state.json, because every harness is
       server-authoritative — without it the next sync would add the model
       right back. A removed *provider* drops its tombstones instead.
-      Models referenced elsewhere (OpenCode model / small_model, Hermes
-      model.provider / model.default / a provider's default_model) make the
-      command refuse unless --force is given, so nothing is left dangling
-      without an explicit decision.
+      References in OpenCode model / small_model (including aliases), Hermes
+      model.provider / model.default, fallback_providers and per-provider
+      defaults are checked before a write. --force leaves a dangling
+      reference as written and reports it.
       Options:
         --model M         remove one model (repeatable); without it the whole
                           provider entry is removed
         --apply           write the changes (default: report only)
         --force           remove even though a reference would dangle, or when
-                          a Hermes match is ambiguous
+                          an endpoint match is ambiguous
         --keep-exclusions keep the tombstones of a removed provider
         --purge-credentials  also drop the provider's keys from
                           ~/.dsh/.credentials.yaml (never from OpenCode's own
@@ -678,10 +699,11 @@ Commands:
         --profile NAME    dsh profile (default: web, else the only one)
         --dry-run         report only; wins over --apply
 
-  provider-sync restore <id> [--model M]... [--target T] [--dry-run]
+  provider-sync restore <id> [--model M]... [--target T] [--profile NAME] [--dry-run]
       Lift tombstones written by remove, so the next \`sync --apply\` re-adds
       the models the server still reports. Without --model every tombstone of
-      that provider is lifted. Writes only the state file.
+      that provider is lifted. An ID or URL can identify the route across
+      the selected harnesses. Writes only the state file, if it changed.
 
   provider-sync migrate --target opencode [--apply] [--dry-run]
       Convert legacy OpenCode 1.x \`provider.<id>\` entries into the native
@@ -705,7 +727,7 @@ Commands:
       else the version tag, else the commit); "+N commits" marks a checkout
       that is ahead of its version tag, so a release date is not mistaken for
       the date of the installed code.
-      Refuses — and changes nothing — when the copy is not a git checkout, the
+      Refuses to move the branch when the copy is not a git checkout, the
       tree has uncommitted changes, HEAD is detached, the branch has no
       upstream, or local and upstream history have diverged.
       --dry-run fetches and reports the plan without moving the branch.
@@ -721,8 +743,8 @@ Context resolution, first match wins:
      Enter accepts it, 0 omits the limit)
   4. omitted with a warning (non-interactive write, no --ctx); in report
      mode a guess is displayed instead so you can see what apply would do
-  Already-configured values are never clobbered — re-ask them with
-  \`provider-sync set-ctx <provider>\`.
+  An existing context is retained when the server omits it. Use
+  \`provider-sync set-ctx <provider>\` to change it explicitly.
 
 Modality resolution:
   - llama.cpp architecture.input_modalities is ground truth and corrects
@@ -753,18 +775,17 @@ DeepSeek Harness key resolution, first match wins:
   key is used to probe, a grant is reported as signed-in but unreadable, and
   provider-sync never adds an apiKeyEnv over such a route (that would override
   the credential dsh resolves itself).
-  --key K is stored in that file under the entry's reference (a new
-  provider gets <ID>_API_KEY, dsh's own convention); --key-env VAR sets
+  --key K is stored in that file under the entry's reference. A new
+  reference starts at <ID>_API_KEY, then _2, _3, etc. if reserved; --key-env VAR sets
   apiKeyEnv: VAR and stores nothing. A keyless OpenAI-compatible server
   gets the placeholder "dummy" so its requests do not fail with
   MISSING_CREDENTIAL.
 
 Safety:
-  - every write is atomic (tmp file + fsync + rename) and preceded by a
-    .bak-provider-sync-* backup; only the last 3 backups per file are kept
-  - the config file is validated after each write against OpenCode's own
-    schema (https://opencode.ai/config.json — the legacy and the 2.x entry
-    shapes); the hermes config is
+  - each file is written atomically (tmp file + fsync + rename); before
+    replacing an existing file the last 3 .bak-provider-sync-* backups are kept
+  - OpenCode provider models are checked locally before writing (both
+    legacy and native entry shapes); the Hermes config is
     re-read and rolled back from its backup if it no longer parses, and the
     dsh configs are re-read and compared provider-by-provider, with the
     same rollback on a mismatch
@@ -774,10 +795,12 @@ Safety:
     the reason) rather than rewritten
   - ~/.dsh/.credentials.yaml is written owner-only (mode 600) — dsh refuses
     to load a store others can read — and a stored secret is never printed
-  - writing commands (add, sync --apply, set-ctx, remove --apply, migrate
-    --apply) take an exclusive lock in the system temp directory (keyed by the
-    config directory), so two runs cannot interleave; read-only commands never
-    take it
+  - writing commands (add, sync --apply, set-ctx, remove --apply, restore,
+    migrate --apply) lock the config directory and the resolved harness and
+    state paths. A shared file blocks a concurrent writer even across different
+    homes; read-only commands take no lock
+  - remove rolls back earlier writes on a reported error; a process or machine
+    crash between files can leave a partial removal
   - --dry-run never writes, in add, sync and set-ctx alike (with --apply on
     the same line it still wins); an unknown flag or a value on a boolean flag
     (--apply=false) is refused instead of guessed, and so is a known flag that
@@ -860,12 +883,32 @@ function geminiCandidates(url) {
 }
 const nz = (v) => (typeof v === "number" && v > 0 ? v : null);
 
+// null means there was no trustworthy listing; [] means the server explicitly
+// listed zero models. Dropping even one unreadable id could delete that model
+// from a working catalog during reconciliation.
+const nonblank = (v) => typeof v === "string" && v.trim().length > 0;
+const lastPage = (json) => (json?.has_more === undefined || json.has_more === false) &&
+  (json?.nextPageToken == null || json.nextPageToken === "");
+function idRows(json, allowModelMap = false) {
+  if (json?.error) return null;
+  let rows = Array.isArray(json) ? json : json?.data;
+  if (allowModelMap && rows === undefined && isPlainObject(json?.models)) {
+    rows = [];
+    for (const [id, model] of Object.entries(json.models)) {
+      if (!nonblank(id) || !isPlainObject(model)) return null;
+      rows.push({ id, ...model });
+    }
+  }
+  return Array.isArray(rows) && rows.every((m) => nonblank(m?.id)) ? rows : null;
+}
+const completeIdRows = (json) => lastPage(json) ? idRows(json) : null;
+
 // ---------- detection ----------
 // one probe per server per run: the opencode and hermes sections often point at
 // the same URL, and re-probing it would triple the request count for no new data
 const _probes = new Map();
 export function probeCached(base, key) {
-  const k = normUrl(base) + "|" + (key || "");
+  const k = JSON.stringify([base.replace(/\/+$/, ""), key || null]);
   if (!_probes.has(k)) _probes.set(k, probe(base, key));
   return _probes.get(k);
 }
@@ -880,17 +923,27 @@ export async function probe(base, key) {
   const title = r.json?.info?.title ?? ((r.text || "").match(/"title"\s*:\s*"([^"]{0,200})"/) || [])[1] ?? "";
   if (r.status === 200 && /unsloth/i.test(title)) return { kind: "unsloth", root };
   r = await req(root + "/api/v0/models", { key });
-  if (r.status === 200 && r.json) return { kind: "lmstudio", root, models: Array.isArray(r.json) ? r.json : r.json.data || [] };
-  r = await req(v1Of(base) + "/models", { key });
-  if (r.status === 200 && r.json) {
-    const data = Array.isArray(r.json) ? r.json : Array.isArray(r.json.data) ? r.json.data : null;
-    if (data) {
-      const first = data[0] || {};
-      return { kind: first.status?.args || first.preset || first.architecture ? "llamacpp" : "openai", root, models: data };
-    }
+  const lm = r.status === 200 ? completeIdRows(r.json) : null;
+  if (lm) return { kind: "lmstudio", root, models: lm };
+  // OpenAI-compatible servers usually use /v1. dsh also accepts an exact
+  // base with /models directly beneath it. Return the base that worked so
+  // add, server sync and mesh all discover the same catalog.
+  let failure;
+  for (const listBase of new Set([v1Of(base), base.replace(/\/+$/, "")])) {
+    r = await req(listBase + "/models", { key });
+    if (r.status === 200) {
+      if (!lastPage(r.json)) return { kind: "offline", root, error: "incomplete /models listing" };
+      const data = idRows(r.json, true);
+      if (data) {
+        const first = data[0] || {};
+        const kind = first.status?.args || first.preset || first.architecture ? "llamacpp" : "openai";
+        return { kind, root, base: listBase, models: data };
+      }
+      failure ??= { kind: "offline", root, status: 200, error: "invalid /models listing" };
+    } else if (r.status === 401 || r.status === 403) failure = { kind: "auth", root, status: r.status };
+    else failure ??= { kind: "offline", root, status: r.status, error: r.error || `HTTP ${r.status} (not a known model server?)` };
   }
-  if (r.status === 401) return { kind: "auth", root };
-  return { kind: "offline", root, status: r.status, error: r.error || (r.status ? "HTTP " + r.status + " (not a known model server?)" : r.text?.slice(0, 80)) };
+  return failure;
 }
 
 // ---------- model specs ----------
@@ -903,9 +956,11 @@ export async function fetchModels(pr, base, key) {
     // probe() already fetched /api/v0/models and handed the payload over
     const data = pr.models || await req(rootOf(base) + "/api/v0/models", { key }).then((r) => {
       if (r.status !== 200) throw new Error("/api/v0/models HTTP " + r.status);
-      return Array.isArray(r.json) ? r.json : r.json?.data || [];
+      const rows = completeIdRows(r.json);
+      if (!rows) throw new Error("invalid or incomplete /api/v0/models listing");
+      return rows;
     });
-    return data.filter((m) => m && m.id).map((m) => ({
+    return data.map((m) => ({
       id: m.id,
       ctx: nz(m.loaded_context_length || m.max_context_length),
       input: m.type === "vlm" ? ["text", "image"] : null,
@@ -916,9 +971,11 @@ export async function fetchModels(pr, base, key) {
     const r = await req(v1Of(base) + "/models", { key });
     if (r.status === 401) throw new Error("401: the server rejected the API key (provider-sync add <id> <url> --key K, or --username U --password P to create one)");
     if (r.status !== 200) throw new Error("/v1/models HTTP " + r.status);
-    return (r.json?.data || []).map((m) => ({ id: m.id, ctx: nz(m.context_length), input: null }));
+    const rows = completeIdRows(r.json);
+    if (!rows) throw new Error("invalid or incomplete /v1/models listing");
+    return rows.map((m) => ({ id: m.id, ctx: nz(m.context_length), input: null }));
   }
-  return [];
+  throw new Error("no verified model listing");
 }
 function specAny(m) {
   if (m.status?.args || m.architecture || m.meta) {
@@ -934,7 +991,7 @@ function specAny(m) {
       input: m.architecture?.input_modalities || null,
     };
   }
-  return { id: m.id, ctx: nz(m.context_length), input: null };
+  return { id: m.id, ctx: listedContext(m), input: null };
 }
 
 // ---------- dsh wire protocols ----------
@@ -945,105 +1002,97 @@ function specAny(m) {
 // route as if it were OpenAI reports a working server as offline.
 const DSH_PROTOCOLS = new Set(["openai-completions", "openai-responses", "anthropic-messages", "google-generative-ai"]);
 const ANTHROPIC_VERSION = "2023-06-01";
-const dshListingUrl = (base, api) => {
-  const b = String(base).replace(/\/+$/, "");
-  if (api === "google-generative-ai") return `${b}/models`;
-  return api === "anthropic-messages"
-    ? `${b.endsWith("/v1") ? b.slice(0, -3) : b}/v1/models?limit=1000`
-    : `${b}/models`;
-};
-// the listing request dsh itself would make for this protocol
-function dshListingReq(base, api, key) {
-  return api === "anthropic-messages"
-    ? { url: dshListingUrl(base, api), key: null, headers: { "anthropic-version": ANTHROPIC_VERSION, ...(key ? { "x-api-key": key } : {}) } }
-    : { url: dshListingUrl(base, api), key, headers: null };
-}
 // Gemini's listing is its own shape: `models: [{ name: "models/gemini-x",
 // inputTokenLimit }]`, where the id carries a `models/` prefix and the context
 // field is inputTokenLimit. Embedding-only entries are not chat models.
 function dshReadGeminiListing(json) {
-  const listed = Array.isArray(json?.models) ? json.models : Array.isArray(json?.data) ? json.data : [];
-  return listed
-    .map((m) => {
-      const raw = typeof m?.name === "string" ? m.name : typeof m?.id === "string" ? m.id : null;
-      if (!raw) return null;
-      const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : null;
-      const embedOnly = methods && methods.length && !methods.some((x) => /generateContent/i.test(x));
-      return {
-        id: raw.replace(/^models\//, ""),
-        ctx: typeof m?.inputTokenLimit === "number" && m.inputTokenLimit > 0 ? m.inputTokenLimit : null,
-        input: null,
-        ...(embedOnly ? { skip: true } : {}),
-      };
-    })
-    .filter(Boolean);
+  const listed = json?.models ?? json?.data;
+  if (json?.error || !Array.isArray(listed)) return null;
+  const specs = [];
+  for (const m of listed) {
+    const raw = m?.name ?? m?.id;
+    const id = typeof raw === "string" && raw.replace(/^models\//, "");
+    const methods = m?.supportedGenerationMethods;
+    if (!nonblank(id) || (methods != null && (!Array.isArray(methods) || !methods.every(nonblank)))) return null;
+    const embedOnly = methods?.length && !methods.some((x) => /generateContent/i.test(x));
+    specs.push({ id, ctx: nz(m.inputTokenLimit), input: null, ...(embedOnly ? { skip: true } : {}) });
+  }
+  return specs;
 }
 
 // the model ids (and context) of a listing reply, in dsh's reading of it
-function dshReadListing(json) {
-  const listed = Array.isArray(json?.data)
-    ? json.data
-    : json?.models && typeof json.models === "object" && !Array.isArray(json.models)
-      ? Object.entries(json.models).filter(([, v]) => v && typeof v === "object").map(([k, v]) => ({ id: k, ...v }))
-      : null;
-  if (!listed) return [];
-  const pos = (...c) => {
-    for (const v of c) if (typeof v === "number" && Number.isInteger(v) && v > 0) return v;
-    return null;
-  };
-  return listed
-    .map((m) => ({ id: typeof m?.id === "string" && m.id ? m.id : null, ctx: pos(m?.contextWindow, m?.context_window, m?.context_length, m?.max_input_tokens, m?.limit?.context) }))
-    .filter((m) => m.id);
+function listedContext(m) {
+  return [m.contextWindow, m.context_window, m.context_length, m.max_input_tokens, m.limit?.context]
+    .find((v) => Number.isInteger(v) && v > 0) ?? null;
+}
+
+// Keep page data private to this operation until the server confirms the end.
+// Both protocols use opaque cursors, never a URL supplied by the server.
+async function probePaged(base, api, key) {
+  const gemini = api === "google-generative-ai";
+  const url = (gemini ? base : v1Of(base)) + "/models";
+  const params = new URLSearchParams(gemini ? {} : { limit: "1000" });
+  let headers = gemini ? (key ? { "x-goog-api-key": key } : {})
+    : { "anthropic-version": ANTHROPIC_VERSION, ...(key ? { "x-api-key": key } : {}) };
+  const info = { api, root: rootOf(base), base };
+  const seen = new Set(), models = new Map();
+  for (;;) {
+    const query = params.toString();
+    const r = await req(query ? `${url}?${query}` : url, { headers });
+    if (r.status === 401 || r.status === 403) {
+      if (gemini && key && !params.has("key")) {
+        params.set("key", key); // retain query auth on all subsequent pages
+        headers = {};
+        continue;
+      }
+      return { ...info, kind: "auth", incomplete: seen.size > 0 };
+    }
+    if (r.status !== 200)
+      return { ...info, kind: "offline", incomplete: seen.size > 0, status: r.status, error: r.error || `HTTP ${r.status}` };
+    const specs = gemini ? dshReadGeminiListing(r.json)
+      : idRows(r.json, true)?.map((m) => ({ id: m.id, ctx: listedContext(m) }));
+    if (!specs)
+      return { ...info, kind: "offline", incomplete: seen.size > 0 || !lastPage(r.json), error: "HTTP 200 but no valid model listing in the answer" };
+    for (const spec of specs) if (!models.has(spec.id)) models.set(spec.id, spec);
+    // Compatible single-page Anthropic servers sometimes omit has_more. Once
+    // pagination has started, require its explicit end marker.
+    if (lastPage(r.json) && (gemini || !seen.size || r.json.has_more === false))
+      return { ...info, kind: gemini ? "gemini" : "anthropic", specs: [...models.values()] };
+    const token = gemini ? r.json.nextPageToken : r.json.last_id;
+    const valid = gemini ? r.json.has_more === undefined || r.json.has_more === false
+      : r.json.has_more === true && !r.json.nextPageToken;
+    if (!valid || !nonblank(token) || seen.has(token) || seen.size >= 1000)
+      return { ...info, kind: "offline", incomplete: true, error: "model listing pagination did not complete (invalid, repeated or excessive cursor)" };
+    seen.add(token);
+    params.set(gemini ? "pageToken" : "after_id", token);
+  }
 }
 const _dshProbes = new Map();
 export function probeDshCached(base, api, key) {
-  const k = normUrl(base) + "|" + api + "|" + (key || "");
+  const k = JSON.stringify([base.replace(/\/+$/, ""), api, key || null]);
   if (!_dshProbes.has(k)) _dshProbes.set(k, probeDsh(base, api, key));
   return _dshProbes.get(k);
 }
 export const clearDshProbeCache = () => _dshProbes.clear();
 export async function probeDsh(base, api, key) {
   if (!DSH_PROTOCOLS.has(api)) return { kind: "unsupported", api };
-  if (api === "google-generative-ai") {
-    // the Gemini listing authenticates with x-goog-api-key; `?key=` is the other
-    // form the API accepts, so a server that only reads the query still answers
-    const b = String(base).replace(/\/+$/, "");
-    const url = dshListingUrl(b, api);
-    let r = await req(url, { headers: key ? { "x-goog-api-key": key } : null });
-    if (key && (r.status === 401 || r.status === 403))
-      r = await req(url + (url.includes("?") ? "&" : "?") + "key=" + encodeURIComponent(key));
-    if (r.status === 200 && r.json) {
-      const models = dshReadGeminiListing(r.json);
-      if (models.length) return { kind: "gemini", api, root: rootOf(b), base: b, specs: models };
-      return { kind: "offline", api, base: b, error: "HTTP 200 but no model listing in the answer" };
+  const b = String(base).replace(/\/+$/, "");
+  if (api === "google-generative-ai" || api === "anthropic-messages") return probePaged(b, api, key);
+  // dsh appends /models to its configured OpenAI base. A sibling /v1 can
+  // expose a different catalog or a different account.
+  if (b !== v1Of(b)) {
+    const r = await req(b + "/models", { key });
+    const info = { api, root: rootOf(b), base: b };
+    if (r.status === 401 || r.status === 403) return { ...info, kind: "auth" };
+    if (r.status === 200) {
+      const rows = lastPage(r.json) && idRows(r.json, true);
+      if (!rows) return { ...info, kind: "offline", error: "invalid or incomplete /models listing" };
+      return { ...info, kind: "openai", models: rows };
     }
-    if (r.status === 401 || r.status === 403) return { kind: "auth", api, root: rootOf(b), base: b };
-    return { kind: "offline", api, root: rootOf(b), base: b, status: r.status, error: r.error || (r.status ? `HTTP ${r.status}` : "no answer") };
+    if (r.status !== 404 && r.status !== 405)
+      return { ...info, kind: "offline", error: r.error || `HTTP ${r.status}` };
   }
-  if (api !== "anthropic-messages") {
-    // the OpenAI protocols keep the shared detection chain (and its run-wide
-    // cache), so a llama.cpp or LM Studio route still gets its richer listing
-    // (allocated ctx from --ctx-size, loaded context, input modalities)
-    const p = await probeCached(base, key);
-    if (p.kind !== "offline") return { ...p, api };
-    // dsh lists at {baseURL}/models, which differs from the /v1 guess when the
-    // configured baseURL carries no /v1
-    const alt = await req(String(base).replace(/\/+$/, "") + "/models", { key });
-    if (alt.status === 200 && alt.json) {
-      const models = dshReadListing(alt.json);
-      if (models.length) return { kind: "openai", api, root: rootOf(base), specs: models.map((m) => ({ id: m.id, ctx: m.ctx, input: null })) };
-    }
-    return { ...p, api };
-  }
-  const { url, key: bearer, headers } = dshListingReq(base, api, key);
-  const r = await req(url, { key: bearer, headers });
-  if (r.status === 200 && r.json) {
-    const models = dshReadListing(r.json);
-    if (models.length) return { kind: "anthropic", api, root: rootOf(base), specs: models };
-    return { kind: "offline", api, error: "HTTP 200 but no model listing in the answer" };
-  }
-  if (r.status === 401 || r.status === 403) return { kind: "auth", api, root: rootOf(base) };
-  return { kind: "offline", api, root: rootOf(base), status: r.status, error: r.error || (r.status ? `HTTP ${r.status}` : "no answer") };
+  return { ...await probeCached(b, key), api };
 }
 
 // ---------- heuristics (used only for NEW models) ----------
@@ -1074,10 +1123,16 @@ const asker = (() => {
 })();
 const ask = asker;
 
+// The map key is OpenCode's local name; an explicit ID is what the provider receives.
+export const serverModelID = (shape, key, model) => {
+  const override = shape === "native" ? model?.modelID : model?.id;
+  return typeof override === "string" && override ? override : key;
+};
 // for every model the server reports no ctx for: --ctx flag, interactive
 // prompt (mode "write" in a terminal), or guess (mode "report")
-async function resolveCtxs(server, { ctxFlag, mode, notes, existing = [] }) {
-  const have = new Set(existing);
+async function resolveCtxs(server, { ctxFlag, mode, notes, existing, shape }) {
+  const have = new Set(Object.keys(existing));
+  for (const [key, model] of Object.entries(existing)) have.add(serverModelID(shape, key, model));
   const map = {};
   for (const m of server) {
     if (m.ctx != null || m.skip) continue;
@@ -1141,6 +1196,7 @@ function freshEntry(id, m, { out, ctxMap, shape = "legacy", today = todayIso() }
   e[releaseField(shape)] = today;
   return e;
 }
+const withContext = (limit, context, out) => ({ ...limit, context, output: limit?.output ?? out });
 export function upsertEntry(old, m, opts) {
   const shape = opts.shape || "legacy";
   const today = opts.today || todayIso();
@@ -1151,7 +1207,7 @@ export function upsertEntry(old, m, opts) {
       e.capabilities = { ...(e.capabilities || {}), input: m.input, output: e.capabilities?.output || ["text"] };
     else e.modalities = { input: m.input, output: e.modalities?.output || ["text"] };
   }
-  if (m.ctx != null) e.limit = { context: m.ctx, output: e.limit?.output || opts.out };
+  if (m.ctx != null) e.limit = withContext(e.limit, m.ctx, opts.out);
   const field = releaseField(shape);
   if (!releaseFresh(e[field], today)) e[field] = today;
   return e;
@@ -1162,30 +1218,35 @@ export const entryInputMods = (shape, m) => ((shape === "native" ? m?.capabiliti
 // existing models object + server specs -> merged + diff
 export function reconcile(models, server, { out, ctxMap, shape = "legacy", today = todayIso() }) {
   const res = { added: [], removed: [], ctx: [], mods: [], dates: [] };
-  const next = {};
-  const seen = new Set();
+  const next = new Map();
+  const byID = new Map(server.map((m) => [m.id, m]));
+  const matched = new Set();
   const dateKey = releaseField(shape);
-  for (const m of server) {
-    seen.add(m.id);
-    if (m.skip) { if (models[m.id]) next[m.id] = models[m.id]; continue; }
-    const old = models[m.id];
-    const updated = upsertEntry(old, m, { out, ctxMap, shape, today });
-    next[m.id] = updated;
-    if (!old) res.added.push(m.id);
-    else {
-      if (m.ctx != null && old.limit?.context !== m.ctx) res.ctx.push([m.id, old.limit?.context, m.ctx]);
-      if (m.input && JSON.stringify(entryInputMods(shape, old)) !== JSON.stringify(m.input))
-        res.mods.push([m.id, entryInputMods(shape, old), m.input]);
-      const before = old[dateKey] ?? null;
-      const after = updated[dateKey] ?? null;
-      if (before !== after) res.dates.push([m.id, before, after]);
-    }
+  const opts = { out, ctxMap, shape, today };
+  // OpenCode references the map key; the server only knows the wire ID.
+  // Each alias can carry a different variant, output limit or request overlay.
+  for (const [key, old] of Object.entries(models)) {
+    const m = byID.get(serverModelID(shape, key, old));
+    if (!m) { res.removed.push(key); continue; }
+    matched.add(m.id);
+    if (m.skip) { next.set(key, old); continue; }
+    const updated = upsertEntry(old, m, opts);
+    next.set(key, updated);
+    if (m.ctx != null && old?.limit?.context !== m.ctx) res.ctx.push([key, old?.limit?.context, m.ctx]);
+    if (m.input && JSON.stringify(entryInputMods(shape, old)) !== JSON.stringify(m.input))
+      res.mods.push([key, entryInputMods(shape, old), m.input]);
+    const before = old?.[dateKey] ?? null;
+    if (before !== updated[dateKey]) res.dates.push([key, before, updated[dateKey]]);
   }
-  for (const id of Object.keys(models)) if (!seen.has(id)) { res.removed.push(id); delete next[id]; }
-  return { models: next, ...res };
+  for (const [id, m] of byID) {
+    if (m.skip || matched.has(id) || Object.hasOwn(models, id)) continue;
+    next.set(id, upsertEntry(null, m, opts));
+    res.added.push(id);
+  }
+  return { models: Object.fromEntries(next), ...res };
 }
 
-import { ind, normUrl, deq, yq, renderModels, hermesSetModels, hermesSetField, parseHermesConfig, writeHermesProviders } from "../lib/hermes-yaml.js";
+import { ind, normUrl, yq, renderModels, hermesSetModels, hermesSetField, hermesRoutingRefs, replaceFieldValue, parseHermesConfig, writeHermesProviders } from "../lib/hermes-yaml.js";
 
 // ---------- hermes (~/.hermes/config.yaml) ----------
 // Two surfaces, one file: the legacy `custom_providers:` list and the
@@ -1284,21 +1345,22 @@ function hermesKeySource(e, ocCfg, ocAuth) {
 // with anything YAML would not take as a plain key quoted away
 const hermesProviderKey = (id) => (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(id) ? id : String(id).replace(/\s+/g, "-"));
 
-// read the file we just wrote and confirm it still says what we intended;
-// a mismatch means the line surgery produced something we do not understand,
-// so the backup (made a moment earlier) is put back and the caller is told
-function verifyHermesWrite(expect) {
-  const after = hermesDocs(readFileSync(HERMES_CFG, "utf8"));
+// Check the planned document and the file read back from disk. Updates keep
+// entry order; verify the edited copy even when a read-only sibling shares its URL.
+function verifyHermesWrite(text, expect) {
+  const after = hermesDocs(text);
   const allowed = new Set(expect.allowErrors || []);
   for (const d of after.docs)
     if (d.error && !allowed.has(d.section)) return `the written file no longer parses (${d.error})`;
   if (expect.entries != null && after.entries.length !== expect.entries)
     return `entry count changed (${expect.entries} -> ${after.entries.length})`;
-  for (const { base, ids, section } of expect.models || []) {
-    const e = after.entries.find((x) => (!section || x.section === section) && normUrl(x.base_url) === normUrl(base));
-    if (!e) return `entry for ${base} disappeared`;
+  for (const { base, ids, section, index, model } of expect.models || []) {
+    const sameRoute = (e) => e.section === section && normUrl(e.base_url) === normUrl(base);
+    const e = index == null ? after.entries.find(sameRoute) : after.entries[index];
+    if (!e || !sameRoute(e)) return `entry for ${base} disappeared`;
     if (JSON.stringify(e.models.map((m) => m.id)) !== JSON.stringify(ids))
       return `models of ${base} did not land as written`;
+    if (model && e.model !== model) return `default model of ${base} did not land as written`;
   }
   return null;
 }
@@ -1312,7 +1374,7 @@ function writeHermesCfg(lines, eol = "\n", expect = {}) {
   } catch (e) {
     throw new Error(`cannot write ${disp(HERMES_CFG)}: ${e.message}`);
   }
-  const bad = verifyHermesWrite(expect);
+  const bad = verifyHermesWrite(readFileSync(HERMES_CFG, "utf8"), expect);
   if (bad) {
     copyFileSync(bak, HERMES_CFG); // roll back to the untouched original
     throw new Error(`${bad} — ${disp(HERMES_CFG)} was restored from ${path.basename(bak)}`);
@@ -1323,7 +1385,7 @@ function writeHermesCfg(lines, eol = "\n", expect = {}) {
 // create or update provider entries so `add` reaches every installed harness.
 // One server can be registered in both Hermes surfaces; matching by base URL
 // finds every copy and updates all of them instead of growing a third.
-export function hermesUpsert({ name, base, key, keyName, model, models, dryRun }) {
+export function hermesUpsert({ name, base, key, keyName = hermesProviderKey(name), replaceKey = !!key, model, models, dryRun }) {
   if (!existsSync(HERMES_CFG)) return { status: "absent", why: `hermes not installed (${disp(HERMES_CFG)} not found)` };
   const text = readFileSync(HERMES_CFG, "utf8");
   const h = hermesDocs(text);
@@ -1331,7 +1393,25 @@ export function hermesUpsert({ name, base, key, keyName, model, models, dryRun }
   // `{env:VAR}` is OpenCode's syntax; Hermes reads `key_env` from
   // ~/.hermes/.env, so an env reference is translated instead of copied
   const ref = envRef(key);
-  const matches = h.entries.filter((e) => normUrl(e.base_url) === normUrl(base));
+  const normalized = normUrl(base);
+  let matches = h.entries.filter((e) => e.base_url && normUrl(e.base_url) === normalized);
+  if (!matches.length) {
+    // The legacy name is its route id. Only fall back to the display name
+    // when the explicit id does not already identify a route.
+    matches = h.entries.filter((e) => (e.key ?? e.name) === keyName);
+    if (!matches.length) {
+      const unreadable = h.docs.flatMap((d) => d.unparsedEntries).find((u) => u.key === keyName);
+      if (unreadable) return { status: "unparsed", why: unreadable.note };
+      matches = h.entries.filter((e) => e.key == null && e.name === name);
+    }
+    if (matches.length && cmd === "sync")
+      return { status: "layout", why: `"${keyName}" already belongs to a Hermes entry — mesh will not change its endpoint` };
+    if (new Set(matches.filter((e) => e.base_url).map((e) => normUrl(e.base_url))).size > 1)
+      return { status: "layout", why: "matching Hermes entries have different endpoints — cannot choose which one to move" };
+    if (!replaceKey && matches.some((e) => !e.flow && e.enabled !== false && e.base_url &&
+      (e.key_env || e.key_cmd || (e.api_key && e.api_key !== "dummy"))))
+      return { status: "layout", why: `"${keyName}" already has a credential for a different URL — supply --key or --key-env for this server` };
+  }
   const writable = matches.filter((e) => !e.flow && e.enabled !== false);
   if (matches.length && !writable.length) {
     const disabled = matches.find((e) => e.enabled === false);
@@ -1339,16 +1419,25 @@ export function hermesUpsert({ name, base, key, keyName, model, models, dryRun }
       return { status: "disabled", why: `the entry for ${base} is disabled (enabled: false) — provider-sync never writes a disabled entry` };
     return { status: "flow", why: `the entry for ${base} is written in flow style on one line — provider-sync will not rewrite it` };
   }
+  const finish = (lines, expect, result) => {
+    // Simulate the same edit for a preview, including its layout checks.
+    expect.allowErrors = h.docs.filter((d) => d.error).map((d) => d.section);
+    const bad = verifyHermesWrite(lines.join(h.eol), expect);
+    if (bad) return { status: "layout", why: bad };
+    if (!dryRun) writeHermesCfg(lines, h.eol, expect);
+    return result;
+  };
   if (writable.length) {
     const found = writable[0];
     const form = found.section === "providers" ? "dict" : "list";
-    if (dryRun) return { status: "updated", name: found.name, n, form };
-    if (writable.length > 1)
+    if (!dryRun && writable.length > 1)
       console.error(`note: ${base} is registered in ${writable.length} Hermes entries (${writable.map((e) => e.section).join(", ")}) — updating all of them`);
     const lines = h.lines.slice();
     // bottom-up: a models splice moves every line below it
     for (const e of [...writable].sort((a, b) => b.idx - a.idx)) {
       hermesSetModels(lines, e, models);
+      if (normUrl(e.base_url) !== normalized)
+        hermesSetField(lines, e, e.baseField || (e.section === "providers" ? "api" : "base_url"), base);
       // `add --model` is the user's explicit default; an existing entry must take it
       const modelField = e.modelField || (e.section === "providers" ? "default_model" : "model");
       if (model && e.model !== model) hermesSetField(lines, e, modelField, model);
@@ -1358,36 +1447,31 @@ export function hermesUpsert({ name, base, key, keyName, model, models, dryRun }
         if (e.api_key && e.api_key !== "dummy") hermesSetField(lines, e, "api_key", "dummy");
       } else if (key && e.api_key !== key) hermesSetField(lines, e, "api_key", key);
     }
-    writeHermesCfg(lines, h.eol, {
+    return finish(lines, {
       entries: h.entries.length,
-      models: writable.map((e) => ({ base, ids: models.map((m) => m.id), section: e.section })),
-    });
-    return { status: "updated", name: found.name, n, form };
+      models: writable.map((e) => ({ base, ids: models.map((m) => m.id), section: e.section, index: h.entries.indexOf(e), model })),
+    }, { status: "updated", name: found.name, n, form });
   }
   // nothing matched: create in the v12+ mapping when it exists (that is the
   // surface that survives Hermes' own migration), else in the legacy list,
   // else create the mapping.
-  const dictDoc = h.docs.find((d) => d.form === "dict" && !d.error && !d.unparsed);
-  const listDoc = h.docs.find((d) => d.form === "list" && !d.error);
+  const broken = h.docs.find((d) => d.error);
+  if (broken) return { status: "layout", why: broken.error }; // cannot check whether that section already owns the id
+  const dictDoc = h.docs.find((d) => d.form === "dict" && !d.unparsed);
+  const listDoc = h.docs.find((d) => d.form === "list");
   const target = dictDoc ? "dict" : listDoc ? "list" : h.docs.length ? null : "dict";
   if (!target) {
-    const broken = h.docs.find((d) => d.error);
     const partial = h.docs.find((d) => d.unparsed);
-    return {
-      status: partial && !broken ? "unparsed" : "layout",
-      why: broken?.error || partial?.unparsedEntries?.[0]?.note || "no usable provider section",
-    };
+    return { status: partial ? "unparsed" : "layout", why: partial?.unparsedEntries?.[0]?.note || "no usable provider section" };
   }
-  if (dryRun) return { status: "created", name, n, form: target };
   const created = target === "list"
     ? hermesUpsertList({ ...listDoc, lines: h.lines, eol: h.eol }, { name, base, key, ref, model, models })
     : hermesUpsertDict(text, { keyName, name, base, key, ref, model, models });
   if (created?.status) return created;
-  writeHermesCfg(created.lines, h.eol, {
+  return finish(created.lines, {
     entries: h.entries.length + 1,
-    models: [{ base, ids: models.map((m) => m.id), section: target === "dict" ? "providers" : "custom_providers" }],
-  });
-  return { status: "created", name, n, form: target };
+    models: [{ base, ids: models.map((m) => m.id), section: target === "dict" ? "providers" : "custom_providers", model }],
+  }, { status: "created", name, n, form: target });
 }
 // append to the legacy `custom_providers:` list
 function hermesUpsertList(h, { name, base, key, ref, model, models }) {
@@ -1398,6 +1482,7 @@ function hermesUpsertList(h, { name, base, key, ref, model, models }) {
     return { status: "layout", why: `existing entries are indented unusually (dash ${h.listInd}, fields ${h.fldInd}) — refusing to append, update by hand` };
   const li = h.listInd, fi = li + 2;
   const lines = h.lines.slice();
+  if (h.inlineEmpty) lines[h.start] = replaceFieldValue(lines[h.start], "");
   let at = h.listEnd;
   while (at > 0 && lines[at - 1].trim() === "") at--;
   // separate the new entry from a following top-level key with one blank line
@@ -1406,9 +1491,9 @@ function hermesUpsertList(h, { name, base, key, ref, model, models }) {
     `${ind(li)}- name: ${yq(name)}`,
     `${ind(fi)}base_url: ${yq(base)}`,
     `${ind(fi)}api_key: ${!ref && key ? yq(key) : "dummy"}`,
-    ...(ref ? [`${ind(fi)}key_env: ${ref}`] : []),
+    ...(ref ? [`${ind(fi)}key_env: ${yq(ref)}`] : []),
     ...(model ? [`${ind(fi)}model: ${yq(model)}`] : []),
-    `${ind(fi)}models:`,
+    `${ind(fi)}models:${models.length ? "" : " {}"}`,
     ...renderModels(models, fi + 2, fi + 4),
     `${ind(fi)}models_discovered: true`,
     ...blank);
@@ -1422,7 +1507,7 @@ function hermesUpsertDict(text, { keyName, name, base, key, ref, model, models }
   return { lines: out.text.split(/\r?\n/) };
 }
 
-async function syncHermes({ apply, ocCfg, ocAuth }) {
+async function syncHermes({ apply, ocCfg, ocAuth, meshState }) {
   if (!existsSync(HERMES_CFG)) { console.log(`hermes (${disp(HERMES_CFG)}): not found — skipped`); return { status: "absent", why: "not installed" }; }
   const text = readFileSync(HERMES_CFG, "utf8");
   const h = hermesDocs(text);
@@ -1436,6 +1521,8 @@ async function syncHermes({ apply, ocCfg, ocAuth }) {
   for (const d of broken) console.log(`hermes (${disp(HERMES_CFG)}): ${d.error} — skipped`);
   const usable = h.docs.filter((d) => !d.error);
   const entries = usable.flatMap((d) => d.entries);
+  for (const d of usable)
+    for (const u of d.unparsedEntries) console.log(`  note: ${u.note} — skipped`);
   if (!entries.length) {
     for (const d of usable)
       console.log(`hermes (${disp(HERMES_CFG)}): ${d.section} ${d.unparsed ? `has ${d.unparsed} item(s) in an unexpected layout` : "found but no entries"} — skipped`);
@@ -1479,13 +1566,15 @@ async function syncHermes({ apply, ocCfg, ocAuth }) {
     }
     if (r.err) { console.log(`  ${tag(r.e)} (${r.e.base_url}): ERROR — ${r.err}`); continue; }
     const e = r.e;
+    if (hermesMeshApi(e) === "openai-completions")
+      rememberMeshListing(meshState, "hermes", e.key || e.name, e.base_url, r.server);
+    const curIds = new Map(e.models.map((m) => [m.id, m]));
     const visible = filterServerModels(
-      r.server.filter((m) => !m.skip).map((m) => ({ id: m.id, ctx: m.ctx ?? null })),
+      r.server.filter((m) => !m.skip).map((m) => ({ id: m.id, ctx: m.ctx ?? curIds.get(m.id)?.ctx ?? null })),
       state,
       { target: "hermes", provider: e.key || e.name, baseURL: e.base_url },
     );
     const live = visible.server;
-    const curIds = new Map(e.models.map((m) => [m.id, m]));
     const liveIds = new Set(live.map((m) => m.id));
     const added = live.filter((m) => !curIds.has(m.id));
     const removed = e.models.filter((m) => !liveIds.has(m.id));
@@ -1508,24 +1597,32 @@ async function syncHermes({ apply, ocCfg, ocAuth }) {
     for (const a of removed) console.log(`    - ${a.id} (no longer on server)`);
     for (const c of ctxCh) console.log(`    ~ ctx ${c.id}: ${curIds.get(c.id).ctx} -> ${c.ctx}`);
     if (defCh) console.log(`    ~ ${defCh.field} ${defCh.from} -> ${defCh.to} (no longer on server)`);
-    if (!added.length && !removed.length && !ctxCh.length && !defCh) { console.log("    in sync"); continue; }
-    for (const m of e.models.filter((m) => m.extra))
-      console.log(`    note: ${m.id} has fields other than context_length — they will be dropped on --apply`);
-    changes += added.length + removed.length + ctxCh.length + (defCh ? 1 : 0);
-    edits.push({ e, live, def: defCh });
+    const catalogChanges = added.length + removed.length + ctxCh.length;
+    if (!catalogChanges && !defCh) { console.log("    in sync"); continue; }
+    if (catalogChanges)
+      for (const m of e.models.filter((m) => m.extra))
+        console.log(`    note: ${m.id} has fields other than context_length — they will be dropped on --apply`);
+    changes += catalogChanges + (defCh ? 1 : 0);
+    edits.push({ e, models: catalogChanges ? live : null, def: defCh });
   }
   if (!edits.length) return { status: "in-sync", n: entries.length };
-  if (!apply) { console.log(`  ${changes} change(s) pending — re-run with --apply to write`); return { status: "pending", changes }; }
   // apply bottom-up so earlier line indices stay valid
   const lines = h.lines.slice();
   for (const ed of edits.sort((a, b) => b.e.idx - a.e.idx)) {
-    hermesSetModels(lines, ed.e, ed.live);
+    if (ed.models) hermesSetModels(lines, ed.e, ed.models);
     if (ed.def) hermesSetField(lines, ed.e, ed.def.field, ed.def.to);
+  }
+  if (!apply) {
+    meshState.hermesText = lines.join(h.eol);
+    console.log(`  ${changes} change(s) pending — re-run with --apply to write`);
+    return { status: "pending", changes };
   }
   const bak = writeHermesCfg(lines, h.eol, {
     entries: entries.length,
     allowErrors: broken.map((d) => d.section),
-    models: edits.map((ed) => ({ base: ed.e.base_url, ids: ed.live.map((m) => m.id), section: ed.e.section })),
+    models: edits.map(({ e, models, def }) => ({
+      base: e.base_url, ids: (models ?? e.models).map((m) => m.id), section: e.section, index: h.entries.indexOf(e), model: def?.to,
+    })),
   });
   console.log(`  APPLIED ${changes} change(s) — backup at ${bak}`);
   return { status: "applied", changes, providers: edits.length };
@@ -1540,10 +1637,18 @@ async function syncHermes({ apply, ocCfg, ocAuth }) {
 
 import { parseDshSettings, writeDshSettings, parseDshPatch, writeDshPatch, parseDshStore, setDshStoreRef, deleteDshStoreRef, deleteDshStoreRecord, dshRefName, PATCH_HEADER } from "../lib/dsh-yaml.js";
 
-function dshProfiles() {
+function dshProfiles(errors = []) {
   try {
-    return readdirSync(DSH_PROFILES, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
-  } catch { return []; }
+    return readdirSync(DSH_PROFILES, { withFileTypes: true }).filter((d) => {
+      if (!d.isSymbolicLink()) return d.isDirectory();
+      const file = path.join(DSH_PROFILES, d.name);
+      try { return statSync(file).isDirectory(); }
+      catch { errors.push(disp(file)); return false; }
+    }).map((d) => d.name).sort();
+  } catch (e) {
+    if (e.code !== "ENOENT" || lstatSync(DSH_PROFILES, { throwIfNoEntry: false })) errors.push(disp(DSH_PROFILES));
+    return [];
+  }
 }
 // the profile whose patch provider-sync edits: --profile wins; else web (the
 // shipped appliance); else the only profile there is. several profiles and no
@@ -1588,37 +1693,67 @@ function dshState({ create = false } = {}) {
 // a home-level cordis.patch.yml applies after every profile patch and would
 // shadow what provider-sync edits; never fight it, report it
 function dshHomeOverride() {
-  if (!existsSync(DSH_HOME_PATCH)) return null;
-  const p = parseDshPatch(readFileSync(DSH_HOME_PATCH, "utf8"));
+  let text;
+  try { text = optionalDshText(DSH_HOME_PATCH); }
+  catch { return { file: DSH_HOME_PATCH, why: `cannot read ${disp(DSH_HOME_PATCH)}` }; }
+  if (text === null) return null;
+  const p = parseDshPatch(text);
   if (p.error) return { file: DSH_HOME_PATCH, why: `cannot read ${disp(DSH_HOME_PATCH)} (${p.error})` };
-  if (p.present) return { file: DSH_HOME_PATCH, why: `${disp(DSH_HOME_PATCH)} targets llm-pi-ai too, and a home-level patch wins over the profile's` };
+  if (p.present) return { file: DSH_HOME_PATCH, parsed: p, why: `${disp(DSH_HOME_PATCH)} targets llm-pi-ai too, and a home-level patch wins over the profile's` };
   return null;
 }
 
-// every apiKeyEnv a dsh profile still names. The credential store is shared by
-// all profiles, so deleting a ref after removing a route from one profile can
-// break another one. Unreadable files are reported and treated as "may use it".
-// `skip` is the file being edited: its surviving routes are already in the
-// caller's keep-set, and its pre-removal state must not make a dropped ref look
-// alive in a dry run.
-function dshProfileRefs({ skip = null } = {}) {
-  const refs = new Set();
+function optionalDshText(file) {
+  try { return readFileSync(file, "utf8"); }
+  catch (e) {
+    if (e.code === "ENOENT" && !lstatSync(file, { throwIfNoEntry: false })) return null;
+    throw e;
+  }
+}
+
+const DSH_RECORD_PREFIX = "llm-pi-ai/";
+const dshRecordKey = (id) => typeof id === "string" && /^[a-z][a-z0-9-]*$/.test(id) ? DSH_RECORD_PREFIX + id : null;
+
+function dshRouteRef(route) {
+  if (!route || typeof route !== "object" || Array.isArray(route)) throw new Error("cannot inspect this route");
+  const ref = route.apiKeyEnv;
+  if (ref == null || ref === "") return null;
+  if (typeof ref !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(ref))
+    throw new Error("cannot inspect this route's credential reference");
+  return ref;
+}
+
+// Evaluate the edited file with its planned routes, even in a dry run. The
+// other profiles share both the explicit ref namespace and the sign-in record
+// for each route id (even a route currently using an explicit ref owns it).
+function dshCredentialUsers(file, providers, omitId) {
+  const refs = new Set(), records = new Set();
   const errors = [];
-  const scan = (file, parse, label) => {
-    if (!existsSync(file) || (skip && path.resolve(file) === path.resolve(skip))) return;
-    try {
-      const parsed = parse(readFileSync(file, "utf8"));
-      if (parsed.error) { errors.push(`${label} (${parsed.error})`); return; }
-      for (const p of Object.values(parsed.providers || {}))
-        if (p && typeof p.apiKeyEnv === "string" && p.apiKeyEnv) refs.add(p.apiKeyEnv);
-    } catch (e) {
-      errors.push(`${label} (${e.message})`);
+  const collect = (routes, omit) => {
+    for (const [id, route] of Object.entries(routes || {})) {
+      if (id === omit) continue;
+      const ref = dshRouteRef(route);
+      if (ref) refs.add(ref);
+      const record = dshRecordKey(id);
+      if (record) records.add(record);
     }
   };
-  scan(DSH_SETTINGS, parseDshSettings, disp(DSH_SETTINGS));
-  for (const name of dshProfiles()) scan(dshPatchPath(name), parseDshPatch, disp(dshPatchPath(name)));
-  scan(DSH_HOME_PATCH, parseDshPatch, disp(DSH_HOME_PATCH));
-  return { refs, errors };
+  try { collect(providers, omitId); } catch { errors.push(disp(file)); }
+  const scan = (other, parse) => {
+    if (path.resolve(other) === path.resolve(file)) return;
+    try {
+      const text = optionalDshText(other);
+      if (text === null) return;
+      if (existsSync(file) && realpathSync(other) === realpathSync(file)) return;
+      const parsed = parse(text);
+      if (parsed.error) throw new Error("unrecognized provider layout");
+      collect(parsed.providers);
+    } catch { errors.push(disp(other)); }
+  };
+  scan(DSH_SETTINGS, parseDshSettings);
+  for (const name of dshProfiles(errors)) scan(dshPatchPath(name), parseDshPatch);
+  scan(DSH_HOME_PATCH, parseDshPatch);
+  return { refs, records, errors };
 }
 
 function dshNotes(st) {
@@ -1638,20 +1773,18 @@ function dshNotes(st) {
 // ~/.dsh/.env); a route that names none authenticates from its own record in
 // the store (`llm-pi-ai/<route>`, what a sign-in writes). Values are never
 // printed.
-const DSH_RECORD_SCOPE = "llm-pi-ai";
 const dshStore = once(() => {
   if (!existsSync(DSH_STORE)) return { refs: new Map(), records: new Map(), error: null };
   try { return parseDshStore(readFileSync(DSH_STORE, "utf8")); }
   catch (e) { return { refs: new Map(), records: new Map(), error: e.message }; }
 });
 const dshHomeEnv = once(() => {
-  const env = {};
-  const f = path.join(DSH_HOME, ".env");
-  if (existsSync(f))
-    for (const line of readFileSync(f, "utf8").split("\n")) {
-      const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
-      if (m) env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, "$2");
-    }
+  const env = Object.create(null);
+  const text = optionalDshText(path.join(DSH_HOME, ".env"));
+  for (const line of (text ?? "").split("\n")) {
+    const m = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (m) env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, "$2");
+  }
   return env;
 });
 // one credential reference, resolved exactly as dsh's reference seam resolves it
@@ -1673,19 +1806,19 @@ function dshKeyOf(p, pid) {
   if (!pid) return { state: "none" };
   // a record id is a lowercase hyphenated identifier (dsh's own rule), so a
   // route named any other way cannot address one
-  if (!/^[a-z][a-z0-9-]*$/.test(pid)) return { state: "none" };
-  const rec = dshStore().records.get(`${DSH_RECORD_SCOPE}/${pid}`);
+  const record = dshRecordKey(pid);
+  const rec = record && dshStore().records.get(record);
   if (!rec) return { state: "none" };
   if (rec.kind === "grant" || (rec.kind !== "api-key" && !rec.opaque && !rec.key && !rec.env?.length))
-    return { state: "grant", ref: `${DSH_RECORD_SCOPE}/${pid}` };
-  if (rec.key) return { state: "record", ref: `${DSH_RECORD_SCOPE}/${pid}`, key: rec.key };
-  if (rec.opaque) return { state: "opaque", ref: `${DSH_RECORD_SCOPE}/${pid}` };
+    return { state: "grant", ref: record };
+  if (rec.key) return { state: "record", ref: record, key: rec.key };
+  if (rec.opaque) return { state: "opaque", ref: record };
   // an api-key record may name the references its value lives under instead
   for (const name of rec.env || []) {
     const hit = dshResolveRef(name);
-    if (hit.key) return { state: "record", ref: `${DSH_RECORD_SCOPE}/${pid}`, via: name, key: hit.key };
+    if (hit.key) return { state: "record", ref: record, via: name, key: hit.key };
   }
-  return { state: "unset", ref: `${DSH_RECORD_SCOPE}/${pid}` };
+  return { state: "unset", ref: record };
 }
 function dshKeyLabel(p, pid) {
   const k = dshKeyOf(p, pid);
@@ -1700,111 +1833,95 @@ function dshKeyLabel(p, pid) {
   return "key";
 }
 
-// deleting stored credentials is deliberately narrow: only refs and record
-// blocks this reader understands, never a value it cannot see, and never a ref
-// another route still names. Owner-only mode is preserved.
-function dshStorePurge({ refs = [], records = [], keepRefs = new Set(), dryRun = false }) {
-  if (!existsSync(DSH_STORE)) return { removed: [], kept: [] };
-  let out = readFileSync(DSH_STORE, "utf8");
-  const removed = [], kept = [];
-  for (const r of refs) {
-    if (keepRefs.has(r)) { kept.push(r); continue; }
-    const res = deleteDshStoreRef(out, r);
-    if (res.removed) { out = res.text; removed.push(r); }
-  }
-  for (const r of records) {
-    const res = deleteDshStoreRecord(out, r);
-    if (res.removed) { out = res.text; removed.push(r); }
-  }
-  if (!removed.length || dryRun) return { removed, kept };
-  const bak = DSH_STORE + ".bak-provider-sync-" + stamp();
-  copyFileSync(DSH_STORE, bak);
-  try { pruneBackups(DSH_STORE); } catch {}
-  atomicWrite(DSH_STORE, out, 0o600);
-  const back = parseDshStore(readFileSync(DSH_STORE, "utf8"));
-  const still = removed.filter((n) => (n.includes("/") ? back.records.has(n) : back.refs.has(n)));
-  if (back.error || still.length) {
-    copyFileSync(bak, DSH_STORE);
-    throw new Error(`the credential${still.length === 1 ? "" : "s"} ${still.join(", ") || "(store unreadable)"} did not leave ${disp(DSH_STORE)} — restored from ${path.basename(bak)}`);
-  }
-  return { removed, kept };
-}
-
-// the credentials store: only ever add or replace single-line refs; dsh
-// refuses to load a store that is not owner-only, so the file is chmod 600
-function dshStoreSet(name, value) {
-  const existed = existsSync(DSH_STORE);
-  const text = existed ? readFileSync(DSH_STORE, "utf8") : "";
-  const out = setDshStoreRef(text, name, value);
-  const bak = DSH_STORE + ".bak-provider-sync-" + stamp();
+// Both documents are verified in memory first, then the exact bytes are read
+// back after rename. Only undo a write that actually reached the destination.
+function writeDshDocument(file, before, text, mode) {
+  let bak = null;
   try {
-    if (existed) {
-      copyFileSync(DSH_STORE, bak);
-      try { pruneBackups(DSH_STORE); } catch {}
-    }
-    atomicWrite(DSH_STORE, out.text, 0o600);
-  } catch (e) {
-    throw new Error(`cannot write ${disp(DSH_STORE)}: ${e.message}`);
-  }
-  const back = parseDshStore(readFileSync(DSH_STORE, "utf8"));
-  if (back.refs.get(name)?.value !== value) {
-    if (existed) copyFileSync(bak, DSH_STORE);
-    throw new Error(`the key did not land in ${disp(DSH_STORE)} — provider-sync cannot claim it is stored`);
-  }
-  return existed ? path.basename(bak) : null;
-}
-
-// an add stores the key before the config (a ref must never dangle); when the
-// config write then fails, put the store back so the key does not outlive the
-// provider it was meant for
-function dshStoreRollback(before) {
-  if (before === null) {
-    if (existsSync(DSH_STORE)) unlinkSync(DSH_STORE);
-  } else {
-    atomicWrite(DSH_STORE, before, 0o600);
-  }
-  const after = existsSync(DSH_STORE) ? readFileSync(DSH_STORE, "utf8") : null;
-  if (after !== before) throw new Error(`${disp(DSH_STORE)} did not read back as it was`);
-}
-
-// re-read what was written and compare provider-by-provider; a mismatch means
-// the surgical edit produced something we do not understand, so the backup is
-// put back and the caller is told
-function verifyDshWrite(file, kind, want) {
-  if (!existsSync(file)) return "the file disappeared after the write";
-  const p = kind === "legacy" ? parseDshSettings(readFileSync(file, "utf8")) : parseDshPatch(readFileSync(file, "utf8"));
-  if (p.error) return `the written file no longer parses (${p.error})`;
-  const got = p.providers ?? {};
-  const sig = (m) => JSON.stringify(Object.fromEntries(Object.entries(m).map(([id, v]) => [id, (Array.isArray(v?.models) ? v.models : []).map((x) => [x?.id ?? null, x?.contextWindow ?? null, x?.input ?? null])])));
-  if (Object.keys(got).length !== Object.keys(want).length)
-    return `provider count changed (${Object.keys(want).length} -> ${Object.keys(got).length})`;
-  if (sig(got) !== sig(want)) return "the providers did not land as written";
-  return null;
-}
-function writeDshFile(file, text, kind, want) {
-  const existed = existsSync(file);
-  const bak = file + ".bak-provider-sync-" + stamp();
-  try {
-    if (existed) {
-      copyFileSync(file, bak);
+    if (before) {
+      bak = file + ".bak-provider-sync-" + stamp();
+      if (existsSync(bak)) bak += "-" + process.hrtime.bigint();
+      writeFileSync(bak, before.text, { flag: "wx", mode: file === DSH_STORE ? 0o600 : before.mode });
       try { pruneBackups(file); } catch {}
     }
-    atomicWrite(file, text);
+    atomicWrite(file, text, mode);
   } catch (e) {
     throw new Error(`cannot write ${disp(file)}: ${e.message}`);
   }
-  const bad = verifyDshWrite(file, kind, want);
-  if (bad) {
-    if (existed) copyFileSync(bak, file);
-    else { try { unlinkSync(file); } catch {} }
-    throw new Error(`${bad} — ${disp(file)} was ${existed ? `restored from ${path.basename(bak)}` : "left as it was"}`);
+  try {
+    const written = snapshotFile(file);
+    if (written?.text !== text || (process.platform !== "win32" && mode !== null && written.mode !== mode))
+      throw new Error(`the write to ${disp(file)} did not verify`);
+  } catch (e) {
+    restoreFile(file, before);
+    throw e;
   }
-  return existed ? path.basename(bak) : null;
+  return bak && path.basename(bak);
+}
+
+function checkDshProviders(text, kind, want) {
+  const p = kind === "legacy" ? parseDshSettings(text) : parseDshPatch(text);
+  if (p.error || JSON.stringify(p.providers ?? {}) !== JSON.stringify(want))
+    throw new Error("the dsh config would not contain the intended provider entries");
+}
+
+function writeDshFile(file, text, kind, want) {
+  checkDshProviders(text, kind, want);
+  const before = snapshotFile(file);
+  return writeDshDocument(file, before, text, before?.mode ?? null);
+}
+
+// Decide record ownership before considering refs. Every retained record,
+// including a sign-in kept for the same id in a second profile, keeps its
+// dependent refs whether or not a route explicitly names one today.
+export function dshStorePurge({ refs, records, keepRefs, keepRecords, errors, dryRun = false, beforeWrite }) {
+  let before, store;
+  const problems = [...errors];
+  try {
+    before = snapshotFile(DSH_STORE);
+    if (!before) return { removed: [], kept: [] };
+    store = parseDshStore(before.text);
+    if (store.error) problems.push(`${disp(DSH_STORE)} (${store.error})`);
+  } catch { problems.push(disp(DSH_STORE)); }
+  if (problems.length) {
+    console.error(`note: cannot inspect ${problems.join("; ")} — keeping all credentials that may be in use`);
+    return { removed: [], kept: [...refs, ...records], uninspected: true };
+  }
+  const candidates = new Set(refs), protectedRefs = new Set(keepRefs);
+  const kept = [], dropRecords = [];
+  for (const [name, rec] of store.records) {
+    const drop = records.has(name) && !keepRecords.has(name);
+    if (drop) dropRecords.push(name);
+    else if (records.has(name)) kept.push(name);
+    for (const ref of rec.env) (drop ? candidates : protectedRefs).add(ref);
+  }
+  let out = before.text;
+  const removed = [];
+  for (const ref of candidates) {
+    if (!store.refs.has(ref)) continue;
+    if (protectedRefs.has(ref)) { kept.push(ref); continue; }
+    out = deleteDshStoreRef(out, ref).text;
+    removed.push(ref);
+  }
+  for (const name of dropRecords) {
+    out = deleteDshStoreRecord(out, name).text;
+    removed.push(name);
+  }
+  if (removed.length) {
+    const back = parseDshStore(out);
+    if (back.error || removed.some((n) => back.refs.has(n) || back.records.has(n)))
+      throw new Error(`the credential purge would not verify in ${disp(DSH_STORE)}`);
+    if (!dryRun) {
+      beforeWrite?.(before);
+      writeDshDocument(DSH_STORE, before, out, 0o600);
+    }
+  }
+  return { removed, kept };
 }
 // provider entries as dsh parses them must be mappings; models must be a list
 function dshProvidersOf(st) {
   if (st.error) throw new Error(st.error);
-  return st.providers && typeof st.providers === "object" && !Array.isArray(st.providers) ? { ...st.providers } : {};
+  return { __proto__: null, ...st.providers };
 }
 // dsh serves a route from its installed catalog and lets `modelOverrides` tune
 // the entries of it; a `models` list *replaces* that catalog, and dsh refuses
@@ -1846,6 +1963,67 @@ const dshWrite = (st, providers) => {
   return st.kind === "legacy" ? writeDshSettings(text, providers) : writeDshPatch(text, providers);
 };
 
+function availableDshRef(pid, reserved) {
+  const base = dshRefName(pid);
+  let ref = base;
+  for (let suffix = 2; reserved(ref); suffix++) ref = `${base}_${suffix}`;
+  return ref;
+}
+
+function dshCredentialPlan(st, providers, pid, { keyFlag, keyRaw, keyEnvFlag }) {
+  const old = providers[pid];
+  const oldRef = Object.hasOwn(providers, pid) ? dshRouteRef(old) : null;
+  if (keyEnvFlag) return { ref: keyEnvFlag };
+  if (oldRef && !keyFlag)
+    return { ref: oldRef, note: `kept the entry's own reference ${oldRef} — pass --key K to change it` };
+  const borrowed = !keyFlag && envRef(keyRaw);
+  if (borrowed && !old) return { ref: borrowed };
+
+  // Read the current store for each write: a single mesh run may already have
+  // allocated a name that did not exist when its read-only probes ran.
+  const before = snapshotFile(DSH_STORE);
+  const store = parseDshStore(before?.text ?? "");
+  if (store.error) throw new Error(store.error);
+  const record = dshRecordKey(pid);
+  const users = dshCredentialUsers(st.file, providers, pid);
+  if (!keyFlag && store.records.has(record) && (old || (!users.errors.length && !users.records.has(record))))
+    return { ref: null, note: `kept the credential dsh stored for "${pid}" (${record}) — pass --key K to replace it` };
+  if (borrowed) return { ref: borrowed };
+
+  const value = keyFlag || keyRaw || "dummy";
+  const stored = store.refs.get(oldRef);
+  const launch = oldRef && process.env[oldRef];
+  const shadowed = launch && launch !== value;
+  const sameKey = stored?.value === value && !shadowed;
+  const ownerOnly = before && !(before.mode & 0o077);
+  if (sameKey && ownerOnly) return { ref: oldRef };
+
+  if (users.errors.length) throw new Error(`cannot inspect credential usage in ${users.errors.join("; ")}`);
+  for (const rec of store.records.values()) for (const ref of rec.env) users.refs.add(ref);
+  const homeEnv = dshHomeEnv();
+  // Filling a shared ref can change another route's key even if an overriding
+  // launch variable hides the change here. Preserve every working fallback.
+  const sharedValue = stored ? stored.value : homeEnv[oldRef] || launch;
+  let ref = oldRef;
+  if (!ref || shadowed || (users.refs.has(ref) && sharedValue !== value)) {
+    const reserved = (name) => users.refs.has(name) || store.refs.has(name) ||
+      Object.hasOwn(process.env, name) || Object.hasOwn(homeEnv, name);
+    ref = availableDshRef(pid, reserved);
+  }
+  const text = sameKey ? before.text : setDshStoreRef(before?.text ?? "", ref, value).text;
+  const back = parseDshStore(text);
+  if (back.error || back.refs.get(ref)?.value !== value)
+    throw new Error(`the key for ${ref} would not verify in ${disp(DSH_STORE)}`);
+  const note = !keyFlag && !keyRaw ? `no key known for ${ref} — storing "dummy" (an OpenAI-compatible route needs one)` : null;
+  return { ref, note, store: value === "dummy" ? "dummy" : "key", before, text };
+}
+
+function dshRouteAt(providers, id, base) {
+  const endpoint = normUrl(base);
+  const matches = (pid) => nonblank(providers[pid]?.baseURL) && normUrl(providers[pid].baseURL) === endpoint;
+  return matches(id) ? id : Object.keys(providers).find(matches);
+}
+
 // create or update an llm-pi-ai provider so `add` reaches every installed
 // harness. Matched by base URL first (re-running updates instead of
 // duplicating), then by id (a moved server re-points its entry).
@@ -1858,8 +2036,7 @@ export function dshUpsert({ id, name, base, api: apiFlag, keyRaw, keyFlag, keyEn
   const ov = dshHomeOverride();
   if (ov) return { status: "overridden", why: ov.why };
   const providers = dshProvidersOf(st);
-  const nb = normUrl(base);
-  let pid = Object.keys(providers).find((k) => providers[k]?.baseURL && normUrl(providers[k].baseURL) === nb);
+  let pid = dshRouteAt(providers, id, base);
   let note = null;
   if (pid && pid !== id) note = `matched the existing entry "${pid}" by base URL — updating it`;
   else if (!pid) {
@@ -1872,46 +2049,17 @@ export function dshUpsert({ id, name, base, api: apiFlag, keyRaw, keyFlag, keyEn
       const owner = clash && typeof clash === "object" && clash.baseURL ? ` (${clash.baseURL})` : "";
       return { status: "refused", why: `"${pid}" is already in use${owner} — refusing to repoint it`, file: st.file };
     }
+    if (clash && !keyFlag && !keyEnvFlag && dshKeyOf(clash, pid).ref)
+      return { status: "refused", why: `"${pid}" already has a credential for a different URL — choose another id or supply --key or --key-env for this server`, file: st.file };
   }
   const old = providers[pid] && typeof providers[pid] === "object" ? providers[pid] : {};
   const existed = !!providers[pid];
   const n = models.length;
   if (dshOverridesOnly(old)) return { status: "refused", why: DSH_OVERRIDES_WHY(pid), file: st.file };
-  // the key: keep the entry's existing reference when there is one; a new
-  // provider follows dsh's own UI convention <ID_UPPER>_API_KEY. --key-env
-  // wins, an {env:VAR} reference borrowed from OpenCode is kept as a ref too.
-  const hasRef = typeof old.apiKeyEnv === "string" && old.apiKeyEnv ? old.apiKeyEnv : null;
-  let ref = keyEnvFlag || hasRef || dshRefName(pid);
-  let storeValue = null;
-  let storeNote = null;
-  // a route dsh authenticated through its own stored record (a sign-in)
-  // keeps that credential: naming an apiKeyEnv here would override it — with
-  // the stored reference if one exists, otherwise with a MISSING_CREDENTIAL
-  const record = dshKeyOf(old, pid);
-  const recordAuth = !hasRef && !!record.ref;
-  if (keyFlag) storeValue = keyFlag;
-  else if (!keyEnvFlag && keyRaw) {
-    const er = envRef(keyRaw);
-    if (er) ref = er;
-    else storeValue = keyRaw;
-  }
-  if (!storeValue && !keyEnvFlag && !envRef(keyRaw)) {
-    if (hasRef) storeNote = `kept the entry's own reference ${hasRef} — pass --key K to change it`;
-    else if (recordAuth) storeNote = `kept the credential dsh stored for "${pid}" (${record.ref}) — pass --key K to replace it`;
-    else {
-      // an OpenAI-compatible route with no resolvable key fails every request
-      // (MISSING_CREDENTIAL), so a keyless server gets the conventional
-      // placeholder — but never over a value the store already holds
-      const src = dshKeyOf({ apiKeyEnv: ref });
-      if (src.state === "unset") {
-        storeValue = "dummy";
-        storeNote = `no key known for ${ref} — storing "dummy" (an OpenAI-compatible route needs one)`;
-      }
-    }
-  }
-  // a record-authenticated route keeps no apiKeyEnv: dsh resolves its own
-  // credential, and an unset reference would override it with a failure
-  const useRef = !(recordAuth && !keyEnvFlag && !storeValue && !hasRef && !envRef(keyRaw));
+  let credential;
+  try { credential = dshCredentialPlan(st, providers, pid, { keyFlag, keyRaw, keyEnvFlag }); }
+  catch (e) { return { status: "refused", why: e.message, file: st.file }; }
+  const { ref } = credential;
   const curModels = Array.isArray(old.models) ? old.models : [];
   const curById = new Map(curModels.map((m) => [m?.id, m]));
   let added = 0, changed = 0;
@@ -1936,33 +2084,35 @@ export function dshUpsert({ id, name, base, api: apiFlag, keyRaw, keyFlag, keyEn
   };
   // no apiKeyEnv at all on a record-authenticated route: the field is omitted,
   // not written as null
-  if (useRef) entry.apiKeyEnv = ref;
+  if (ref) entry.apiKeyEnv = ref;
   else delete entry.apiKeyEnv;
   providers[pid] = entry;
   const res = {
     status: existed ? "updated" : "created",
-    pid, n, ref: useRef ? ref : null,
-    store: storeValue ? (storeValue === "dummy" ? "dummy" : "key") : null,
+    pid, n, ref,
+    store: credential.store ?? null,
     file: st.file, kind: st.kind,
     added, changed, removed,
     // both notes can apply at once (an entry matched by base URL that also keeps a
     // credential); report them together rather than dropping the second
-    note: [note, storeNote].filter(Boolean).join("; ") || null,
+    note: [note, credential.note].filter(Boolean).join("; ") || null,
   };
-  if (dryRun) return res;
-  let storeBefore = null, storeAttempted = false;
+  let wroteStore = false;
   try {
-    if (storeValue) {
-      storeBefore = existsSync(DSH_STORE) ? readFileSync(DSH_STORE, "utf8") : null;
-      storeAttempted = true;
-      dshStoreSet(ref, storeValue); // before the config: a ref must never dangle
-    }
     const out = dshWrite(st, providers);
-    writeDshFile(st.file, out.text, st.kind, providers);
+    checkDshProviders(out.text, st.kind, providers);
+    if (dryRun) return res;
+    const before = snapshotFile(st.file);
+    if ((before?.text ?? "") !== st.text) throw new Error(`${disp(st.file)} changed while preparing the dsh write`);
+    if (credential.store) {
+      writeDshDocument(DSH_STORE, credential.before, credential.text, 0o600);
+      wroteStore = true;
+    }
+    if (out.text !== st.text) writeDshDocument(st.file, before, out.text, before?.mode ?? null);
   } catch (e) {
     let why = e.message;
-    if (storeAttempted) {
-      try { dshStoreRollback(storeBefore); }
+    if (wroteStore) {
+      try { restoreFile(DSH_STORE, credential.before); }
       catch (re) { why += `; ${disp(DSH_STORE)} could not be rolled back: ${re.message}`; }
     }
     return { status: "error", why, pid, ref, file: st.file };
@@ -1970,7 +2120,7 @@ export function dshUpsert({ id, name, base, api: apiFlag, keyRaw, keyFlag, keyEn
   return res;
 }
 
-async function syncDsh({ apply }) {
+async function syncDsh({ apply, meshState }) {
   if (!existsSync(DSH_HOME)) { console.log(`dsh (${disp(DSH_HOME)}): not found — skipped`); return { status: "absent", why: "not installed" }; }
   const state = readState();
   const st = dshState();
@@ -2022,6 +2172,7 @@ async function syncDsh({ apply }) {
       continue;
     }
     if (r.err) { console.log(`  ${r.id} (${r.base}): ERROR — ${r.err}`); continue; }
+    rememberMeshListing(meshState, "dsh", r.id, r.base, r.server);
     const p = providers[r.id];
     const cur = Array.isArray(p.models) ? p.models : [];
     const visible = filterServerModels(
@@ -2051,7 +2202,6 @@ async function syncDsh({ apply }) {
     edits.push({ id: r.id, live });
   }
   if (!edits.length) return { status: "in-sync", n: ids.length };
-  if (!apply) { console.log(`  ${changes} change(s) pending — re-run with --apply to write`); return { status: "pending", changes }; }
   const next = { ...providers };
   for (const ed of edits) {
     const p = next[ed.id];
@@ -2060,6 +2210,11 @@ async function syncDsh({ apply }) {
     const models = [];
     for (const m of ed.live) models.push(dshModelFields(curById.get(m.id) ?? null, m));
     next[ed.id] = { ...p, models };
+  }
+  if (!apply) {
+    meshState.dshProviders = next;
+    console.log(`  ${changes} change(s) pending — re-run with --apply to write`);
+    return { status: "pending", changes };
   }
   const out = dshWrite(st, next);
   const bak = writeDshFile(st.file, out.text, st.kind, next);
@@ -2072,6 +2227,12 @@ async function syncDsh({ apply }) {
 // others. It only adds and enriches: removals stay with the server sync and
 // `remove`. Sources are read from all installed harnesses, writes go only to
 // the selected --target.
+function meshSourceKey(raw, ref, resolved) {
+  if (ref && resolved !== "dummy") return { kind: "env", ref };
+  if (!ref && raw && raw !== "dummy") return { kind: "literal", value: raw };
+  return { kind: "none" };
+}
+
 export function opencodeMeshSources(cfg, auth = loadAuth()) {
   const out = [];
   for (const id of providerIds(cfg)) {
@@ -2083,50 +2244,49 @@ export function opencodeMeshSources(cfg, auth = loadAuth()) {
     for (const [mid, m] of Object.entries(entry.models || {})) {
       if (!m || typeof m !== "object") continue;
       models.push({
-        id: mid,
+        id: serverModelID(shape, mid, m),
         ctx: typeof m.limit?.context === "number" ? m.limit.context : null,
         input: entryInputMods(shape, m),
         releaseDate: m.releaseDate ?? m.release_date ?? null,
       });
     }
-    let key = { kind: "none" };
     const ck = configApiKey(cfg, id);
-    const ref = ck ? envRef(ck) : null;
-    if (ref) key = { kind: "env", ref };
-    else if (ck && ck !== "dummy") key = { kind: "literal", value: ck };
-    else {
-      // a database key can be used for probing but is never copied out
-      const c = credentialFor(id, auth, cfg);
-      if (c.key && c.key !== "dummy") key = { kind: "store", value: c.key };
-      else if (c.state === "stored" || c.state === "unknown") key = { kind: "store" };
-    }
-    out.push({ target: "opencode", id, name: entry.name || id, baseURL, api: entry.api || null, pkg: entry.package ?? entry.npm ?? null, models, key, enabled: true, writable: true, why: null });
+    const c = credentialFor(id, auth, cfg);
+    const key = meshSourceKey(ck, envRef(ck), c.key);
+    const hasKey = !!(ck && ck !== "dummy") || Object.hasOwn(auth, id) || ["stored", "unknown"].includes(c.state);
+    out.push({
+      target: "opencode", id, name: entry.name || id, baseURL, api: shape === "native" ? entry.api || null : null,
+      pkg: entry.package ?? entry.npm ?? null, models, modelKeys: new Set(Object.keys(entry.models || {})),
+      key, hasKey, probeKey: c.key, enabled: true, writable: true,
+    });
   }
   return out;
 }
 
-export function hermesMeshSources(text, { cfg = {}, auth = {} } = {}) {
+function hermesMeshApi(e) {
+  if (!e.transport || e.transport === "openai_chat" || e.transport === "chat_completions") return "openai-completions";
+  if (e.transport === "anthropic_messages") return "anthropic-messages";
+  return e.transport;
+}
+
+export function hermesMeshSources(text, { cfg = {}, auth = {}, doc } = {}) {
   const out = [];
-  let h;
-  try { h = hermesDocs(text); } catch { return out; }
-  for (const e of h.entries) {
+  try { doc ??= hermesDocs(text); } catch { return out; }
+  for (const e of doc.entries) {
     if (!e || e.enabled === false || !e.base_url) continue;
     const models = (e.models || [])
       .filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id)
       .map((m) => ({ id: m.id, ctx: typeof m.ctx === "number" ? m.ctx : null, input: null, releaseDate: null }));
-    let key = { kind: "none" };
-    const raw = typeof e.api_key === "string" ? e.api_key : null;
-    if (e.key_env) key = { kind: "env", ref: e.key_env };
-    else if (raw && raw.startsWith("${") && raw.endsWith("}")) key = { kind: "env", ref: raw.slice(2, -1) };
-    else if (raw && raw !== "dummy") key = { kind: "literal", value: raw };
-    else {
-      // a key from ~/.hermes/.env is probe-only, like OpenCode's database
-      const hk = hermesKey(e, cfg, auth);
-      if (hk?.key && hk.key !== "dummy") key = { kind: "store", value: hk.key };
-    }
+    const raw = e.api_key && e.api_key !== "dummy" ? e.api_key : null;
+    const ref = raw ? /^\$\{([^}]+)\}$/.exec(raw)?.[1] : e.key_env;
+    const probeKey = hermesKey(e, cfg, auth).key || (ref && process.env[ref]);
+    const key = meshSourceKey(raw, ref, probeKey);
     // a flow-style entry can be read, it just cannot be rewritten in place, so
     // it stays a usable source (writable is false) instead of being discarded
-    out.push({ target: "hermes", id: e.key || e.name || e.base_url, name: e.name || e.key || e.base_url, baseURL: e.base_url, api: e.api || null, pkg: null, models, key, enabled: e.enabled !== false, writable: !e.flow, why: null });
+    out.push({
+      target: "hermes", id: e.key || e.name || e.base_url, name: e.name || e.key || e.base_url,
+      baseURL: e.base_url, api: hermesMeshApi(e), models, key, probeKey, enabled: true, writable: !e.flow,
+    });
   }
   return out;
 }
@@ -2141,69 +2301,22 @@ export function dshMeshSources(st) {
       ? p.models.filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id)
         .map((m) => ({ id: m.id, ctx: typeof m.contextWindow === "number" ? m.contextWindow : null, input: Array.isArray(m.input) ? m.input : null, releaseDate: null }))
       : [];
-    let key = { kind: "none" };
-    if (typeof p.apiKeyEnv === "string" && p.apiKeyEnv) key = { kind: "env", ref: p.apiKeyEnv };
-    else {
-      const dk = dshKeyOf(p, pid);
-      if (dk.key && dk.key !== "dummy") key = { kind: "store", value: dk.key };
-      else if (["stored", "opaque", "grant"].includes(dk.state)) key = { kind: "store" };
-    }
-    out.push({ target: "dsh", id: pid, name: p.displayName || pid, baseURL: p.baseURL, api: p.api || "openai-completions", pkg: null, models, key, enabled: true, writable: true, why: null });
+    const dk = dshKeyOf(p, pid);
+    const key = meshSourceKey(null, p.apiKeyEnv, dk.key);
+    const overrides = dshOverridesOnly(p);
+    out.push({
+      target: "dsh", id: pid, name: p.displayName || pid, baseURL: p.baseURL, api: p.api || "openai-completions",
+      pkg: null, models, key, hasKey: !!dk.ref, probeKey: dk.key,
+      enabled: true, writable: !overrides, skipWhy: overrides ? DSH_OVERRIDES_WHY(pid) : null,
+    });
   }
   return out;
 }
 
-const meshModel = (m) => ({ id: m.id, ctx: typeof m.ctx === "number" ? m.ctx : null, input: Array.isArray(m.input) ? m.input : null, releaseDate: null });
-
-// what a harness already holds for a group's server, in the shape planTarget
-// expects: models and whether it has a key that actually works
-function opencodeMeshExisting(group, cfg, auth) {
-  for (const id of providerIds(cfg)) {
-    const { shape, entry } = providerShape(cfg, id);
-    if (normUrl(entryBaseURL(shape, entry)) !== group.normKey) continue;
-    const models = [];
-    for (const [mid, m] of Object.entries(entry?.models || {})) {
-      if (!m || typeof m !== "object") continue;
-      models.push({ id: mid, ctx: typeof m.limit?.context === "number" ? m.limit.context : null, input: entryInputMods(shape, m) });
-    }
-    const c = credentialFor(id, auth, cfg);
-    const ck = configApiKey(cfg, id);
-    const hasKey = (c.state === "value" && !!c.key && c.key !== "dummy") || c.state === "stored";
-    const key = ck ? (envRef(ck) ? { kind: "env", ref: envRef(ck) } : ck === "dummy" ? { kind: "none" } : { kind: "literal", value: ck })
-      : c.state === "unresolved" ? { kind: "env", ref: c.ref }
-      : c.state === "value" && c.key && c.key !== "dummy" ? { kind: "literal", value: c.key }
-      : { kind: "none" };
-    return { id, models, hasKey, key };
-  }
-  return null;
-}
-
-function dshMeshExisting(group, st) {
-  let providers;
-  try { providers = dshProvidersOf(st); } catch { return null; }
-  for (const [pid, p] of Object.entries(providers)) {
-    if (!p || typeof p !== "object" || Array.isArray(p) || !p.baseURL) continue;
-    if (normUrl(p.baseURL) !== group.normKey) continue;
-    const models = Array.isArray(p.models)
-      ? p.models.filter((m) => m && typeof m === "object" && m.id).map((m) => ({ id: m.id, ctx: typeof m.contextWindow === "number" ? m.contextWindow : null, input: Array.isArray(m.input) ? m.input : null }))
-      : [];
-    const dk = dshKeyOf(p, pid);
-    const hasKey = (!!dk.key && dk.key !== "dummy") || ["stored", "opaque", "grant"].includes(dk.state);
-    const key = typeof p.apiKeyEnv === "string" && p.apiKeyEnv ? { kind: "env", ref: p.apiKeyEnv }
-      : dk.state === "env" && dk.ref ? { kind: "env", ref: dk.ref }
-      : dk.key && dk.key !== "dummy" ? { kind: "literal", value: dk.key }
-      : { kind: "none" };
-    return { id: pid, models, hasKey, key };
-  }
-  return null;
-}
-
 // a Hermes group can register the same server in both surfaces (and in
 // several copies): every writable copy is one target entry
-function hermesMeshExisting(group, text, cfg, auth) {
-  let h;
-  try { h = hermesDocs(text); } catch { return null; }
-  const matches = h.entries.filter((e) => e && normUrl(e.base_url) === group.normKey);
+function hermesMeshExisting(group, entries) {
+  const matches = entries.filter((e) => e && normUrl(e.base_url) === group.normKey);
   if (!matches.length) return null;
   const writable = matches.filter((e) => !e.flow && e.enabled !== false);
   if (!writable.length) {
@@ -2218,55 +2331,132 @@ function hermesMeshExisting(group, text, cfg, auth) {
         seen.add(m.id);
         models.push({ id: m.id, ctx: typeof m.ctx === "number" ? m.ctx : null, input: null });
       }
-  const keyed = writable.map((e) => {
-    const k = hermesKey(e, cfg, auth);
-    return !!k?.key && k.key !== "dummy";
-  });
-  const hasKey = keyed.every(Boolean);
-  // `hermesUpsert` writes one key to every matching copy, so a partly keyed
-  // server cannot be filled without touching a copy that already works: keep
-  // both as they are instead of shadowing or replacing a working credential
-  const partialKey = !hasKey && keyed.some(Boolean);
-  const keyOf = (e) => {
-    const raw = typeof e.api_key === "string" ? e.api_key : null;
-    if (e.key_env) return { kind: "env", ref: e.key_env };
-    if (raw && raw.startsWith("${") && raw.endsWith("}")) return { kind: "env", ref: raw.slice(2, -1) };
-    if (raw && raw !== "dummy") return { kind: "literal", value: raw };
-    return { kind: "none" };
-  };
+  // The writer updates every matching copy. A declared reference (including
+  // one that is unset in this process) or key command belongs to its owner.
+  const hasKey = writable.some((e) => e.key_env || e.key_cmd || (e.api_key && e.api_key !== "dummy"));
   const first = writable[0];
-  return { id: first.key || first.name || group.normKey, models, hasKey, partialKey, key: keyOf(first) };
+  return { id: first.key || first.name || group.normKey, models, hasKey };
+}
+
+// Check the surface the Hermes writer would append to before probing a new
+// provider. A usable existing copy can still be updated in a partial document.
+function hermesMeshAppendRefusal(h) {
+  if (h.error) return h.error;
+  if (!h.docs.length || h.docs.some((d) => d.form === "dict" && !d.error && !d.unparsed)) return null;
+  const list = h.docs.find((d) => d.form === "list" && !d.error);
+  if (!list) return h.error || h.docs.flatMap((d) => d.unparsedEntries || [])[0]?.note || "no usable provider section";
+  if (list.unparsed) return "cannot append beside an unreadable custom_providers entry";
+  if (list.entries.length && list.fldInd !== list.listInd + 2) return "cannot append to an unusually indented custom_providers list";
+  return null;
 }
 
 const meshKeyLabel = (key) => key.kind === "literal" ? "key copied" : key.kind === "env" ? "key reference copied" : "key not copied";
 const meshKeyRaw = (key) => key.kind === "literal" ? key.value : key.kind === "env" ? `{env:${key.ref}}` : null;
 const meshPlural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
-async function probeMeshGroup(group, key) {
-  let status = "offline", models = [], error = null;
-  const protocol = chooseProtocol(group, "opencode").ok ? "openai-completions"
-    : chooseProtocol(group, "dsh").ok ? chooseProtocol(group, "dsh").api : null;
-  if (!protocol) return { status: "skip", models: [], error: null };
-  try {
-    const pr = protocol === "openai-completions"
-      ? await probeCached(group.baseURL, key)
-      : await probeDshCached(group.baseURL, protocol, key);
-    if (pr.kind === "offline" || pr.kind === "unsupported") {
-      error = pr.error || (pr.status ? `HTTP ${pr.status}` : "no answer");
-    } else if (pr.kind === "auth") {
-      status = "auth";
-    } else {
-      const list = await fetchModels(pr, group.baseURL, key);
-      models = list.filter((m) => m && m.id && !m.skip).map(meshModel);
-      status = models.length ? "ok" : "zero";
-    }
-  } catch (e) {
-    error = e.message;
+// Fresh installs need not have a cache yet. Include OpenCode's built-in
+// integrations and local runtimes, even when models.dev has no entry.
+const KNOWN_OC_IDS = `
+302ai abacus abliteration-ai above agentrouter agnes ai-router aiand aihubmix aixy aki-io alibaba alibaba-cn
+alibaba-coding-plan alibaba-coding-plan-cn alibaba-token-plan alibaba-token-plan-cn amazon-bedrock ambient amd
+anthropic anyapi arcee atomic-chat auriko azure azure-cognitive-services bailing baseten berget blueclaw bothub
+cerebras chutes clarifai claude-agent claudinio cline-pass cloudferro-sherlock cloudflare-ai-gateway cloudflare-workers-ai
+cohere coralbricks cortecs crof crossmodel crusoe daoxe databricks deepinfra deepseek digitalocean dinference drun
+ebcloud echo edenai empiriolabs evroc fastrouter fireworks-ai freemodel friendli frogbot github-copilot
+github-copilot-enterprise gitlab gmicloud google google-vertex google-vertex-anthropic greenpt groq helicone
+hetzner hpc-ai huggingface hyper iflowcn impossibl inception inceptron inference inferx infomaniak io-net
+iteracompute jalapeno jiekou kenari kilo kimi-for-coding klokintegration kosmik kuae-cloud-coding-plan lilac litellm llama
+llmgateway llmgateway-providers llmtech llmtr lmstudio longcat lucidquery lynkr meganova merge-gateway meta
+minimax minimax-cn minimax-cn-coding-plan minimax-coding-plan mistral mixlayer moark modal model-oracle-ai modelis
+modelscope moonshotai moonshotai-cn morph nan nano-gpt nearai nebius neon neosmith neuralwatt nova novita-ai
+nvidia ofox ollama ollama-cloud openai opencode opencode-go openreason openrouter opper orcarouter ovhcloud pendra
+perplexity perplexity-agent pioneer poe poolside privatemode-ai qihang-ai qiniu-ai qvac regolo-ai requesty
+routing-run runinfra sakana salad-cloud sap-ai-core sarvam scaleway scnet-token-plan scx-ai sensenova siliconflow
+siliconflow-cn snowflake-cortex stackit standardcompute stepfun stepfun-ai stepfun-ai-step-plan stepfun-step-plan
+subconscious submodel synthetic tencent-coding-plan tencent-token-plan tencent-tokenhub tensorx the-grid-ai
+thinkingmachines tinfoil togetherai tokengo tokenrouter trustedrouter umans-ai umans-ai-coding-plan unorouter
+upstage v0 vancine venice vercel vivgrid vllm volcengine volcengine-coding-plan vultr wafer.ai wandb watsonx xai
+xiaomi xiaomi-token-plan-ams xiaomi-token-plan-cn xiaomi-token-plan-sgp xpersona zai zai-coding-plan zeldoc
+zenifra zenmux zhipuai zhipuai-coding-plan`.trim().split(/\s+/);
+
+// Asking the OpenCode CLI for a catalog can start its service and initialize
+// the data directory. Read checkpointed provider IDs without creating sidecars.
+function opencodeDbIds(sql) {
+  if (!authInDb || !existsSync(authBackend.dbPath)) return [];
+  const uri = pathToFileURL(authBackend.dbPath);
+  uri.searchParams.set("immutable", "1");
+  const result = spawnSync("sqlite3", ["-batch", "-readonly", "-init", os.devNull, uri.href, sql], {
+    encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"],
+  });
+  return result.status === 0 ? result.stdout.trim().split(/\r?\n/).filter(Boolean) : [];
+}
+const opencodeAccountIds = once(() => new Set(opencodeDbIds("SELECT DISTINCT integration_id FROM credential")));
+
+function opencodeMeshTaken(cfg, auth) {
+  const taken = new Map();
+  for (const id of [...KNOWN_OC_IDS, ...Object.keys(auth), ...Object.keys(_dbCreds || {}), ...opencodeAccountIds()]) taken.set(id, null);
+  const cacheHome = process.env.XDG_CACHE_HOME || path.join(os.homedir(), ".cache");
+  for (const file of [path.join(cacheHome, "opencode/models.json"), process.env.OPENCODE_MODELS_PATH]) {
+    if (!file || !existsSync(file)) continue;
+    try {
+      const catalog = JSON.parse(readFileSync(file, "utf8"));
+      for (const [id, provider] of Object.entries(catalog)) {
+        taken.set(id, null);
+        if (typeof provider?.id === "string") taken.set(provider.id, null);
+      }
+    } catch { /* an absent or unreadable cache does not free a known builtin */ }
   }
-  return { status, models, error };
+  const catalogIds = opencodeDbIds(`SELECT DISTINCT json_extract(p.value, '$.id')
+    FROM kv, json_each(json_extract(kv.value, '$.body')) AS p
+    WHERE (kv.key = 'models-dev:v2:catalog' OR kv.key GLOB 'models-dev:v2:catalog:*')
+    AND p.type = 'object'`);
+  for (const id of catalogIds) taken.set(id, null);
+  for (const id of providerIds(cfg)) {
+    const { shape, entry } = providerShape(cfg, id);
+    taken.set(id, entryBaseURL(shape, entry) || null);
+  }
+  return taken;
 }
 
-async function runMesh({ apply, target, auth, state, out }) {
+const meshRoute = (target, id, url) => `${target}\0${id}\0${normUrl(url)}`;
+function meshListing(server) {
+  const models = server.filter((m) => m && m.id && !m.skip);
+  return { status: models.length ? "ok" : "zero", models };
+}
+function rememberMeshListing(meshState, target, id, url, server) {
+  if (!flags.provider) meshState.listings.set(meshRoute(target, id, url), meshListing(server));
+}
+
+const dshMeshRefTaken = (ref, refs) => refs.has(ref) || dshResolveRef(ref).state !== "unset";
+function reserveDshMeshRef(plan, existing, refs) {
+  if (plan.action === "skip" || plan.action === "none" || existing?.hasKey) return;
+  refs.add(plan.key.kind === "env" ? plan.key.ref : availableDshRef(plan.id, (ref) => dshMeshRefTaken(ref, refs)));
+}
+
+async function probeMeshGroup(group, protocol, listings) {
+  const key = group.probeKey === "dummy" ? flags.key || "dummy" : group.probeKey || flags.key || null;
+  for (const s of group.sources) {
+    if ((s.api || "openai-completions") !== protocol || (s.probeKey || flags.key || null) !== key) continue;
+    const observed = listings.get(meshRoute(s.target, s.id, s.baseURL));
+    if (observed) return observed;
+  }
+  // dsh speaks the protocol at the configured baseURL, which need not end in
+  // /v1. Its probe still shares richer llama.cpp and LM Studio discovery.
+  const dshSource = group.sources.find((s) => s.target === "dsh" && s.api === protocol);
+  const base = dshSource?.baseURL || group.baseURL;
+  try {
+    const pr = dshSource || protocol !== "openai-completions"
+      ? await probeDshCached(base, protocol, key)
+      : await probeCached(base, key);
+    if (pr.kind === "auth") return { status: "auth" };
+    if (pr.kind === "offline") return { status: "offline", error: pr.error };
+    return meshListing(await fetchModels(pr, base, key));
+  } catch (e) {
+    return { status: "offline", error: e.message };
+  }
+}
+
+async function runMesh({ apply, target, auth, state, meshState, out }) {
   const report = [], written = [];
   let changes = 0;
   if (flags.provider) return { summary: "skipped — --provider", report, written, changes };
@@ -2278,14 +2468,13 @@ async function runMesh({ apply, target, auth, state, out }) {
   const ocActive = selected.includes("opencode") && (target === "opencode" || opencodeInstalled());
   const fresh = ocActive && !ocOnDisk;
   // a fresh 2.x install gets a native config, a 1.x install the legacy shape
-  const ocCfg = ocOnDisk ? loadCfg() : ocActive ? (authInDb ? { providers: {} } : { provider: {} }) : {};
+  const ocCfg = meshState.ocCfg ?? (ocOnDisk ? loadCfg() : ocActive && authInDb ? { providers: {} } : { provider: {} });
   // read sources from every installed harness, even when OpenCode is not a target
   const sources = [];
-  const haveOc = ocOnDisk;
-  if (haveOc) sources.push(...opencodeMeshSources(ocCfg, auth));
-  const hermesText = existsSync(HERMES_CFG) ? readFileSync(HERMES_CFG, "utf8") : null;
-  if (hermesText != null)
-    try { sources.push(...hermesMeshSources(hermesText, { cfg: ocCfg, auth })); } catch {}
+  if (ocOnDisk) sources.push(...opencodeMeshSources(ocCfg, auth));
+  const hermesText = meshState.hermesText ?? (existsSync(HERMES_CFG) ? readFileSync(HERMES_CFG, "utf8") : null);
+  const hermesDoc = hermesText != null ? hermesDocs(hermesText) : null;
+  if (hermesDoc) sources.push(...hermesMeshSources(hermesText, { cfg: ocCfg, auth, doc: hermesDoc }));
   let dshSt = null;
   if (existsSync(DSH_HOME)) {
     try { dshSt = dshState(); } catch {}
@@ -2293,86 +2482,69 @@ async function runMesh({ apply, target, auth, state, out }) {
     // profile's catalog, so they must not become mesh sources
     if (dshSt && (dshSt.kind === "empty" || dshSt.error || dshHomeOverride())) dshSt = null;
   }
-  if (dshSt)
+  if (dshSt) {
+    if (meshState.dshProviders) dshSt.providers = meshState.dshProviders;
     try { sources.push(...dshMeshSources(dshSt)); } catch {}
+  }
   const groups = groupSources(sources);
-  const ocTaken = new Map();
-  if (haveOc)
-    for (const id of providerIds(ocCfg)) {
-      const { shape, entry } = providerShape(ocCfg, id);
-      const u = entryBaseURL(shape, entry);
-      if (u) ocTaken.set(id, u);
-    }
   // ids already used by each target, so a new entry never repoints another
   // server's entry (dsh matches by id when no base URL matches)
+  const needsOcId = ocActive && groups.some((g) => !g.sources.some((s) => s.target === "opencode"));
+  const ocTaken = needsOcId ? opencodeMeshTaken(ocCfg, auth) : new Map();
   const hermesTaken = new Map();
-  if (hermesText != null)
-    try {
-      for (const e of hermesDocs(hermesText).entries || []) {
-        if (!e || !e.base_url) continue;
-        for (const id of [e.key, e.name]) if (id && !hermesTaken.has(id)) hermesTaken.set(id, e.base_url);
-      }
-    } catch {}
+  const hermesEntries = hermesDoc?.entries || [];
+  const hermesAppendRefusal = hermesDoc && hermesMeshAppendRefusal(hermesDoc);
+  for (const e of hermesEntries)
+    for (const id of [e.key, e.name]) if (id && !hermesTaken.has(id)) hermesTaken.set(id, e.base_url || null);
   const dshTaken = new Map();
-  if (dshSt)
-    try {
-      // an incomplete entry (no base URL) still owns its id: dsh matches by id
-      // when no URL matches, so taking that id would rewrite its models
-      for (const [pid, p] of Object.entries(dshProvidersOf(dshSt)))
-        dshTaken.set(pid, p && typeof p === "object" && !Array.isArray(p) && p.baseURL ? p.baseURL : null);
-    } catch {}
-  const wanted = [];
+  const dshRefs = new Set();
+  if (dshSt && selected.includes("dsh")) {
+    const providers = dshProvidersOf(dshSt);
+    for (const record of dshStore().records.keys())
+      if (record.startsWith(DSH_RECORD_PREFIX)) dshTaken.set(record.slice(DSH_RECORD_PREFIX.length), null);
+    for (const [id, p] of Object.entries(providers)) dshTaken.set(id, p?.baseURL || null);
+    for (const ref of dshCredentialUsers(dshSt.file, providers).refs) dshRefs.add(ref);
+  }
   // a provider the user disabled in OpenCode is never written there, even when
   // another harness knows it — but it stays a source for Hermes and dsh
   const ocDisabled = new Set(Array.isArray(ocCfg.disabled_providers) ? ocCfg.disabled_providers.filter((v) => typeof v === "string") : []);
-  const ocDisabledUrls = new Set();
-  if (haveOc && ocDisabled.size)
-    for (const id of providerIds(ocCfg)) {
-      if (!ocDisabled.has(id)) continue;
-      const { shape, entry } = providerShape(ocCfg, id);
-      const u = entryBaseURL(shape, entry);
-      if (u) ocDisabledUrls.add(normUrl(u));
-    }
   if (selected.includes("opencode") && !ocActive && groups.length)
     report.push("opencode: skipped — opencode not installed");
-  for (const g of groups) {
-    if (selected.includes("opencode") && ocActive) {
-      const existing = opencodeMeshExisting(g, ocCfg, auth);
-      const id = chooseProviderId(g, { existingId: existing?.id || null, taken: ocTaken }).id;
-      const disabled = ocDisabled.has(id) || (existing && ocDisabled.has(existing.id))
-        || ocDisabledUrls.has(g.normKey)
-        || g.sources.some((s) => s.target === "opencode" && ocDisabled.has(s.id));
-      wanted.push({ g, target: "opencode", existing, skipWhy: disabled ? "disabled in OpenCode" : null });
-    }
-    if (selected.includes("hermes") && hermesText != null) {
-      const e = hermesMeshExisting(g, hermesText, ocCfg, auth);
-      wanted.push({ g, target: "hermes", existing: e && !e.skipWhy ? e : null, skipWhy: e?.skipWhy || null });
-    }
-    if (selected.includes("dsh") && dshSt)
-      wanted.push({ g, target: "dsh", existing: dshMeshExisting(g, dshSt), skipWhy: null });
-  }
-  // one probe per server: an existing target is probed too, so a live server
-  // stays the truth and a stale cache cannot re-add a model it dropped
-  const probes = new Map();
-  for (const w of wanted) {
-    if (w.skipWhy || probes.has(w.g.normKey)) continue;
-    const cred = w.g.key;
-    const key = cred.kind === "literal" ? cred.value
-      : cred.kind === "env" ? derefKey(`{env:${cred.ref}}`)
-      : cred.kind === "store" ? cred.value ?? null
-      : flags.key || null;
-    probes.set(w.g.normKey, await probeMeshGroup(w.g, key));
-  }
+  const active = { opencode: ocActive, hermes: hermesText != null, dsh: !!dshSt };
   const takenFor = { opencode: ocTaken, hermes: hermesTaken, dsh: dshTaken };
   const plans = [];
-  for (const w of wanted) {
-    if (w.skipWhy) {
-      plans.push({ ...w, probe: null, plan: { action: "skip", id: null, why: w.skipWhy, added: [], models: [], key: { kind: "none" } } });
-      continue;
+  for (const g of groups) {
+    let groupProbe;
+    for (const t of selected) {
+      if (!active[t]) continue;
+      const existing = t === "hermes" ? hermesMeshExisting(g, hermesEntries) : g.sources.find((s) => s.target === t);
+      const taken = takenFor[t];
+      // dsh invents a credential reference from the route ID when no explicit
+      // reference will be copied. That name can belong to a different route.
+      const reserved = t === "dsh" && g.key.kind !== "env" ? (id) => dshMeshRefTaken(dshRefName(id), dshRefs) : undefined;
+      const { id } = chooseProviderId(g, { existingId: existing?.id, taken, reserved });
+      const protocol = chooseProtocol(g, t, existing);
+      let why = existing?.skipWhy || protocol.why;
+      if (t === "hermes" && !existing && !why) why = hermesAppendRefusal;
+      if (t === "opencode" && (ocDisabled.has(id) || g.sources.some((s) => s.target === t && ocDisabled.has(s.id))))
+        why = "disabled in OpenCode";
+      if (why) {
+        plans.push({ g, target: t, plan: { action: "skip", id: existing?.id, why } });
+        continue;
+      }
+      if (existing && g.sources.every((s) => s.target === t)) continue;
+      // A route may see a narrower listing than another credential on the
+      // same URL. Its own successful server phase is authoritative, even
+      // when its package cannot be translated into a new route elsewhere.
+      let probe = existing && meshState.listings.get(meshRoute(t, existing.id, g.baseURL));
+      if (!probe) {
+        groupProbe ??= await probeMeshGroup(g, protocol.api, meshState.listings);
+        probe = groupProbe;
+      }
+      const plan = planTarget(g, { target: t, existing, id, protocol, probe, state, taken });
+      if (t === "dsh") reserveDshMeshRef(plan, existing, dshRefs);
+      plans.push({ g, target: t, plan, probe, existing });
     }
-    const probe = probes.get(w.g.normKey) || null;
-    const plan = planTarget(w.g, { target: w.target, existing: w.existing, probe, state, taken: takenFor[w.target] });
-    plans.push({ ...w, plan, probe });
   }
   const pending = plans.filter(({ plan }) => ["create", "update", "key"].includes(plan.action));
   changes = pending.length;
@@ -2403,7 +2575,6 @@ async function runMesh({ apply, target, auth, state, out }) {
           providers++;
         }
         saveCfg(ocCfg);
-        reportValidate(ocCfg);
         if (fresh) console.log(`created ${CFG}`);
         written.push(`  opencode  ${disp(CFG)}  ${providers} provider(s), ${models} model(s)${fresh ? ", new config file" : ""}`);
       } catch (e) {
@@ -2445,7 +2616,7 @@ async function runMesh({ apply, target, auth, state, out }) {
         let r;
         try {
           r = dshUpsert({
-            id: plan.id, name: plan.name, base: g.baseURL, api: plan.protocol,
+            id: plan.id, name: plan.name, base: entry.existing?.baseURL || g.baseURL, api: plan.protocol,
             keyRaw: meshKeyRaw(plan.key),
             models: plan.models.map((m) => ({ id: m.id, ctx: m.ctx ?? null, input: m.input })),
             create: false, refuseIdClash: true,
@@ -2492,66 +2663,75 @@ async function runMesh({ apply, target, auth, state, out }) {
 }
 
 // ---------- validation ----------
-// What OpenCode itself accepts, per its published schema
-// (https://opencode.ai/config.json — `ProviderConfig` for a legacy
-// `provider.<id>` entry, `Config.ModelEncoded` for a native `providers.<id>`
-// one). Both model maps set additionalProperties:false, so a key outside these
-// sets is an error in OpenCode — and, just as important, a key inside them is
-// not: reporting a valid entry as broken would be worse than missing a typo.
+// Check the model fields we manage before writing. Native fields and model
+// types follow https://opencode.ai/docs/providers/#models .
 const MODS = new Set(["text", "image", "audio", "video", "pdf"]);
+const isPlainObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+const stringList = (v) => Array.isArray(v) && v.every((item) => typeof item === "string");
+const stringHeaders = (v) => isPlainObject(v) && Object.values(v).every((item) => typeof item === "string");
 const LEGACY_MODEL_KEYS = new Set([
   "id", "name", "family", "release_date", "attachment", "reasoning", "temperature",
   "tool_call", "interleaved", "cost", "limit", "modalities", "experimental",
   "status", "provider", "options", "headers", "variants",
 ]);
 const NATIVE_MODEL_KEYS = new Set([
-  "modelID", "family", "name", "releaseDate", "compatibility", "package", "settings",
+  "modelID", "type", "family", "name", "releaseDate", "compatibility", "package", "settings",
   "headers", "body", "capabilities", "variants", "cost", "disabled", "limit",
 ]);
-const NATIVE_CAPABILITY_KEYS = new Set(["tools", "input", "output", "temperature", "reasoning"]);
-export function validate(cfg) {
-  const errs = [];
+const FREEFORM_FORMATS = new Set(["text", "regex", "lark"]);
+const NATIVE_CAPABILITY_KEYS = new Set(["tools", "freeform", "input", "output", "temperature", "reasoning"]);
+function validationIssues(cfg) {
+  const issues = new Map();
   for (const pid of providerIds(cfg)) {
     const { shape, entry } = providerShape(cfg, pid);
-    for (const k of Object.keys(entry?.models || {})) {
-      const m = entry.models[k];
-      const where = `${pid}/${k}`;
-      if (!m || typeof m !== "object") { errs.push(`${where}: model entry is not an object`); continue; }
+    for (const [k, m] of Object.entries(entry?.models || {})) {
+      // Include the offending value in the comparison, never in the report:
+      // replacing an invalid value with a different invalid value is a new issue.
+      const bad = (message, value) => issues.set(JSON.stringify([shape, pid, k, message, value]), `${pid}/${k}: ${message}`);
+      if (!isPlainObject(m)) { bad("model entry is not an object", m); continue; }
+      if (m.name !== undefined && typeof m.name !== "string") bad("name must be a string", m.name);
       if (shape === "native") {
-        // a native model declares capabilities, and its input/output lists are
-        // free strings in the schema — so only the known keys and value types
         for (const key of Object.keys(m))
-          if (!NATIVE_MODEL_KEYS.has(key)) errs.push(`${where}: unknown model key "${key}"`);
+          if (!NATIVE_MODEL_KEYS.has(key)) bad(`unknown model key "${key}"`, m[key]);
+        if (m.type !== undefined && typeof m.type !== "string") bad("type must be a string", m.type);
+        if (m.modelID !== undefined && typeof m.modelID !== "string") bad("modelID must be a string", m.modelID);
+        if (m.releaseDate !== undefined && !(typeof m.releaseDate === "string" && /^\d{4}-\d{2}(-\d{2})?$/.test(m.releaseDate)))
+          bad("releaseDate must be YYYY-MM or YYYY-MM-DD", m.releaseDate);
+        if (m.headers !== undefined && !stringHeaders(m.headers)) bad("headers must contain strings", m.headers);
+        if (m.variants !== undefined && !(Array.isArray(m.variants) && m.variants.every((v) => isPlainObject(v) && typeof v.id === "string")))
+          bad("variants must be a list of objects with IDs", m.variants);
+        if (m.limit !== undefined && !isPlainObject(m.limit)) bad("limit must be an object", m.limit);
+        for (const side of ["context", "input", "output"])
+          if (m.limit?.[side] !== undefined && !Number.isSafeInteger(m.limit[side])) bad(`limit.${side} must be an integer`, m.limit[side]);
         const caps = m.capabilities;
-        if (caps !== undefined && (typeof caps !== "object" || caps === null || Array.isArray(caps)))
-          errs.push(`${where}: capabilities must be an object`);
+        if (caps !== undefined && !isPlainObject(caps))
+          bad("capabilities must be an object", caps);
         else if (caps) {
           for (const key of Object.keys(caps))
-            if (!NATIVE_CAPABILITY_KEYS.has(key)) errs.push(`${where}: unknown capability "${key}"`);
+            if (!NATIVE_CAPABILITY_KEYS.has(key)) bad(`unknown capability "${key}"`, caps[key]);
           for (const side of ["input", "output"])
-            if (caps[side] !== undefined && !(Array.isArray(caps[side]) && caps[side].every((v) => typeof v === "string")))
-              errs.push(`${where}: capabilities.${side} must be a list of strings`);
+            if (caps[side] !== undefined && !stringList(caps[side])) bad(`capabilities.${side} must be a list of strings`, caps[side]);
+          if (caps.freeform !== undefined && !(Array.isArray(caps.freeform) && caps.freeform.every((v) => FREEFORM_FORMATS.has(v))))
+            bad("capabilities.freeform must be a list of text, regex or lark formats", caps.freeform);
           for (const flag of ["tools", "temperature"])
-            if (caps[flag] !== undefined && typeof caps[flag] !== "boolean") errs.push(`${where}: capabilities.${flag} must be true or false`);
+            if (caps[flag] !== undefined && typeof caps[flag] !== "boolean") bad(`capabilities.${flag} must be true or false`, caps[flag]);
         }
         continue;
       }
-      for (const key of Object.keys(m)) if (!LEGACY_MODEL_KEYS.has(key)) errs.push(`${where}: unknown model key "${key}"`);
-      // only the legacy limit requires both numbers; a native one may carry
-      // context alone
-      if (m.limit && (!m.limit.context || !m.limit.output)) errs.push(`${where}: limit needs context+output`);
-      for (const side of ["input", "output"])
-        for (const v of m.modalities?.[side] || []) if (!MODS.has(v)) errs.push(`${where}: bad modality "${v}"`);
-      if (m.modalities?.input && !m.modalities.input.includes("text")) errs.push(`${where}: input must include "text"`);
+      for (const key of Object.keys(m)) if (!LEGACY_MODEL_KEYS.has(key)) bad(`unknown model key "${key}"`, m[key]);
+      if (m.limit && (!m.limit.context || !m.limit.output)) bad("limit needs context+output", m.limit);
+      for (const side of ["input", "output"]) {
+        const values = m.modalities?.[side];
+        if (values === undefined) continue;
+        if (!stringList(values)) { bad(`modalities.${side} must be a list of strings`, values); continue; }
+        for (const v of values) if (!MODS.has(v)) bad(`bad modality "${v}"`, [side, v]);
+        if (side === "input" && !values.includes("text")) bad('input must include "text"', values);
+      }
     }
   }
-  return errs;
+  return issues;
 }
-function reportValidate(cfg) {
-  const errs = validate(cfg);
-  if (errs.length) { console.log("VALIDATION ERRORS:"); for (const e of errs) console.log("  " + e); process.exitCode = 1; }
-  return errs.length === 0;
-}
+export const validate = (cfg) => [...validationIssues(cfg).values()];
 
 // ---------- migrate: legacy provider.<id> -> native providers.<id> ----------
 // OpenCode 2.x reads legacy entries by migrating them at load, but drops the
@@ -2561,122 +2741,214 @@ function reportValidate(cfg) {
 // field with no native equivalent makes the whole entry skipped, because a
 // half-converted provider that OpenCode would load differently is worse than
 // leaving the working legacy one alone.
-const NATIVE_PACKAGE = "@opencode/ai/providers/openai-compatible";
-const LEGACY_PACKAGE_MAP = new Map([
-  ["@ai-sdk/openai-compatible", NATIVE_PACKAGE],
-  ["@ai-sdk/openai", "@opencode/ai/providers/openai"],
-  ["@ai-sdk/anthropic", "@opencode/ai/providers/anthropic"],
-  ["@ai-sdk/google", "@opencode/ai/providers/google"],
-  ["@ai-sdk/amazon-bedrock", "@opencode/ai/providers/amazon-bedrock"],
-  ["@ai-sdk/azure", "@opencode/ai/providers/azure"],
-  ["@ai-sdk/mistral", "@opencode/ai/providers/mistral"],
-  ["@ai-sdk/groq", "@opencode/ai/providers/groq"],
-  ["@ai-sdk/xai", "@opencode/ai/providers/xai"],
-  ["@ai-sdk/cerebras", "@opencode/ai/providers/cerebras"],
-  ["@ai-sdk/cohere", "@opencode/ai/providers/cohere"],
-  ["@ai-sdk/togetherai", "@opencode/ai/providers/togetherai"],
-  ["@ai-sdk/perplexity", "@opencode/ai/providers/perplexity"],
-  ["@ai-sdk/gateway", "@opencode/ai/providers/gateway"],
-  ["@openrouter/ai-sdk-provider", "@opencode/ai/providers/openrouter"],
-]);
-const isPlainObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
-export const mapLegacyPackage = (npm) =>
-  typeof npm === "string" && npm ? LEGACY_PACKAGE_MAP.get(npm) || npm : NATIVE_PACKAGE;
+// https://opencode.ai/docs/migrate-v1/#providers : keep the runtime choice,
+// including the absence of an override on a built-in catalog provider.
+export function mapLegacyPackage(npm) {
+  if (!npm) return undefined;
+  const name = npm.replace(/^aisdk:/, "").replace(/^@opencode-ai\/ai\//, "@opencode/ai/");
+  return name.startsWith("@opencode/ai/") ? name : `aisdk:${name}`;
+}
 
-function convertLegacyModel(key, m, dropped = []) {
+// V1's @ai-sdk/openai-compatible passed non-setting model/variant options
+// through as request body fields. Other runtimes receive their package settings.
+const COMPATIBLE_SETTINGS = new Set([
+  "apiKey", "baseURL", "timeout", "chunkTimeout", "headerTimeout",
+  "reasoningEffort", "textVerbosity", "user", "strictJsonSchema",
+]);
+// V1 options are open-ended, but V2 reads some names as typed settings of its
+// own. Refuse an ambiguous nested override rather than write an unusable entry.
+function migrationSettingsIssue(settings, providerLevel) {
+  for (const field of providerLevel ? ["cache", "compaction", "tls"] : ["cache", "compaction"])
+    if (Object.hasOwn(settings, field)) return `${field} needs manual conversion`;
+  if (settings.encoding !== undefined && !["zstd", "gzip", "none"].includes(settings.encoding))
+    return "encoding must be zstd, gzip or none";
+  if (providerLevel) {
+    if (settings.transport !== undefined && !["http", "websocket"].includes(settings.transport))
+      return "transport must be http or websocket";
+    for (const key of ["timeout", "chunkTimeout", "headerTimeout"])
+      if (settings[key] !== undefined && settings[key] !== false && !Number.isFinite(settings[key]))
+        return `${key} must be a number or false`;
+  }
+  return null;
+}
+function legacyModelOverlay(options, npm) {
+  if (!isPlainObject(options)) return { why: "must be an object" };
+  // These have package-specific merging or control semantics. Leave the legacy
+  // entry in place rather than silently activating a variant or losing headers.
+  for (const key of ["disabled", "headers", "body", "extraBody", "cache"])
+    if (Object.hasOwn(options, key)) return { why: `contains "${key}", which needs manual conversion` };
+  if (options.thinking?.blockBinding === false || options.reasoningConfig?.blockBinding === false)
+    return { why: "contains a thinking blockBinding override that needs manual conversion" };
+  const overlay = { settings: structuredClone(options) };
+  if (npm === "@ai-sdk/openai-compatible") {
+    const entries = Object.entries(overlay.settings);
+    overlay.settings = Object.fromEntries(entries.filter(([key]) => COMPATIBLE_SETTINGS.has(key)));
+    const body = entries.filter(([key]) => !COMPATIBLE_SETTINGS.has(key));
+    if (body.length) overlay.body = Object.fromEntries(body);
+  }
+  const why = migrationSettingsIssue(overlay.settings, false);
+  return why ? { why } : { overlay };
+}
+
+function convertLegacyModel(key, m, npm, dropped) {
   const bad = (why) => ({ ok: false, why: `model "${key}" ${why}` });
   if (!isPlainObject(m)) return bad("is not an object");
   const e = {};
-  const caps = isPlainObject(m.capabilities) ? structuredClone(m.capabilities) : {};
-  let input = Array.isArray(caps.input) ? [...caps.input] : null;
-  let output = Array.isArray(caps.output) ? [...caps.output] : null;
+  const caps = {};
   for (const [k, v] of Object.entries(m)) {
     switch (k) {
       case "modalities": {
         if (!isPlainObject(v)) return bad("has modalities that are not an object");
-        for (const side of Object.keys(v)) {
+        for (const [side, values] of Object.entries(v)) {
           if (side !== "input" && side !== "output") return bad(`has modalities.${side}, which has no native equivalent`);
-          if (!Array.isArray(v[side]) || !v[side].every((x) => typeof x === "string"))
+          if (!stringList(values) || !values.every((x) => MODS.has(x)))
             return bad(`has modalities.${side} that is not a list of strings`);
+          caps[side] = [...values];
         }
-        if (v.input) input = [...new Set([...input || [], ...v.input])];
-        if (v.output) output = [...new Set([...output || [], ...v.output])];
         break;
       }
-      case "attachment":
+      case "attachment": {
         if (typeof v !== "boolean") return bad("has a non-boolean attachment");
-        // the native shape has no attachment flag: it is implied by the input list
-        if (v) {
-          input = input || ["text"];
-          if (!input.includes("image")) input.push("image");
+        const input = m.modalities?.input;
+        if (input === undefined) {
+          if (!v) return bad("has attachment: false with inherited inputs; its modalities need manual conversion");
+          caps.input = ["text", "image"];
+        } else if (Array.isArray(input) && v !== input.some((item) => item !== "text")) {
+          return bad("has conflicting attachment and modalities.input values");
         }
         break;
+      }
       case "tool_call":
         if (typeof v !== "boolean") return bad("has a non-boolean tool_call");
         caps.tools = v;
         break;
       case "reasoning":
         if (typeof v !== "boolean") return bad("has a non-boolean reasoning");
-        if (v) caps.reasoning = { supported: true };
+        caps.reasoning = { supported: v };
         break;
       case "temperature":
         if (typeof v !== "boolean") return bad("has a non-boolean temperature");
         caps.temperature = v;
         break;
       case "release_date":
-        if (e.releaseDate !== undefined) return bad("names its release date twice");
         e.releaseDate = v;
         break;
       case "id":
-        if (e.modelID !== undefined) return bad("names its model id twice");
         e.modelID = v;
         break;
-      case "options":
+      case "options": {
+        const r = legacyModelOverlay(v, npm);
+        if (r.why) return bad(`options ${r.why}`);
+        Object.assign(e, r.overlay);
+        break;
+      }
+      case "variants": {
+        if (!isPlainObject(v)) return bad("variants must be a V1 object keyed by variant ID");
+        e.variants = [];
+        for (const [id, options] of Object.entries(v)) {
+          if (!id || id.includes("#")) return bad(`has an invalid variant ID "${id}"`);
+          const r = legacyModelOverlay(options, npm);
+          if (r.why) return bad(`variant "${id}" ${r.why}`);
+          e.variants.push({ id, ...r.overlay });
+        }
+        break;
+      }
+      case "status":
+        if (v !== "deprecated") return bad(`has a "${k}" that cannot be preserved natively`);
+        e.disabled = true;
+        break;
+      case "cost": {
+        if (!isPlainObject(v) || !Number.isFinite(v.input) || !Number.isFinite(v.output))
+          return bad("cost needs numeric input and output prices");
+        if (Object.keys(v).some((field) => !["input", "output", "cache_read", "cache_write"].includes(field)))
+          return bad("cost includes a tier or field that needs manual conversion");
+        e.cost = { input: v.input, output: v.output };
+        for (const side of ["read", "write"]) {
+          const price = v[`cache_${side}`];
+          if (price === undefined) continue;
+          if (!Number.isFinite(price)) return bad(`cost.cache_${side} must be a number`);
+          e.cost.cache ??= {};
+          e.cost.cache[side] = price;
+        }
+        break;
+      }
+      case "name":
+      case "family":
+        if (typeof v !== "string") return bad(`${k} must be a string`);
+        e[k] = v;
+        break;
+      case "headers":
+        if (!stringHeaders(v)) return bad("headers must contain strings");
+        e.headers = structuredClone(v);
+        break;
+      case "limit":
+        if (!isPlainObject(v) || Object.keys(v).some((field) => !["input", "output", "context"].includes(field)))
+          return bad("limit has a shape that needs manual conversion");
+        e.limit = structuredClone(v);
+        break;
       case "interleaved":
       case "experimental":
-      case "status":
       case "provider":
-        return bad(`has a legacy "${k}" field with no native equivalent`);
+        return bad(`has a legacy "${k}" field that needs manual conversion`);
       default:
-        if (NATIVE_MODEL_KEYS.has(k)) e[k] = structuredClone(v);
-        else if (LEGACY_MODEL_KEYS.has(k)) return bad(`has a legacy "${k}" field with no native equivalent`);
+        if (NATIVE_MODEL_KEYS.has(k)) return bad(`mixes the native "${k}" field into a legacy entry`);
         // A key in neither schema is already dead config: OpenCode's v1
         // decoder ignores excess properties and its own migration drops them.
         // Carry the provider forward and report the drop instead of leaving
         // the whole entry legacy over a value nothing ever read.
-        else dropped.push([key, k]);
+        dropped.push([key, k]);
     }
   }
-  caps.input = input || ["text"];
-  caps.output = output || ["text"];
-  e.capabilities = caps;
+  // Absence means "inherit from the catalog" on V2. In particular do not
+  // impose text-only input on an inherited multimodal model.
+  if (Object.keys(caps).length) e.capabilities = caps;
   return { ok: true, model: e };
 }
-export function legacyToNative(entry) {
-  if (!isPlainObject(entry)) return { ok: false, why: "entry is not an object" };
-  if (entry.npm !== undefined && typeof entry.npm !== "string") return { ok: false, why: "npm is not a string" };
-  if (entry.options !== undefined && !isPlainObject(entry.options)) return { ok: false, why: "options is not an object" };
-  if (entry.models !== undefined && !isPlainObject(entry.models)) return { ok: false, why: "models is not an object" };
-  const models = {};
-  const dropped = [];
-  for (const [mid, m] of Object.entries(entry.models || {})) {
-    const r = convertLegacyModel(mid, m, dropped);
-    if (!r.ok) return r;
-    models[mid] = r.model;
-  }
+export function legacyToNative(entry, id = "provider") {
+  const bad = (why) => ({ ok: false, why });
+  if (!isPlainObject(entry)) return bad("entry is not an object");
+  if (["azure-cognitive-services", "google-vertex-anthropic"].includes(id))
+    return bad("this V1 namespace was consolidated in V2; its models and references need manual migration");
+  for (const key of Object.keys(entry))
+    if (!["api", "npm", "name", "env", "options", "models"].includes(key)) return bad(`provider field "${key}" needs manual conversion`);
+  for (const key of ["api", "npm", "name"])
+    if (entry[key] !== undefined && typeof entry[key] !== "string") return bad(`${key} is not a string`);
+  if (entry.env !== undefined && !stringList(entry.env)) return bad("env must be a list of variable names");
+  if (entry.options !== undefined && !isPlainObject(entry.options)) return bad("options is not an object");
+  if (entry.models !== undefined && !isPlainObject(entry.models)) return bad("models is not an object");
   const out = {};
-  for (const [k, v] of Object.entries(entry)) {
-    if (k === "npm" || k === "options" || k === "models") continue;
-    out[k] = structuredClone(v);
+  if (entry.npm) out.package = mapLegacyPackage(entry.npm);
+  if (entry.name !== undefined) out.name = entry.name;
+  if (entry.env) out.env = [...entry.env];
+  const { headers, body, setCacheKey, ...settings } = structuredClone(entry.options || {});
+  if (headers !== undefined) {
+    if (!stringHeaders(headers)) return bad("options.headers must contain string values");
+    out.headers = headers;
   }
-  out.package = entry.package || mapLegacyPackage(entry.npm);
-  // runtime settings live in options on 1.x and in settings on 2.x; every
-  // option (baseURL, apiKey, timeout, headers, ...) is carried over unchanged
-  out.settings = {
-    ...(isPlainObject(entry.settings) ? structuredClone(entry.settings) : {}),
-    ...(entry.options ? structuredClone(entry.options) : {}),
-  };
-  out.models = models;
+  if (body !== undefined) {
+    if (!isPlainObject(body)) return bad("options.body must be an object");
+    out.body = body;
+  }
+  if (setCacheKey !== undefined) {
+    if (typeof setCacheKey !== "boolean") return bad("options.setCacheKey must be true or false");
+    out.compatibility = { supportsPromptCacheKey: setCacheKey };
+  }
+  for (const field of ["baseURL", "apiKey"])
+    if (settings[field] !== undefined && typeof settings[field] !== "string") return bad(`options.${field} must be a string`);
+  const settingsIssue = migrationSettingsIssue(settings, true);
+  if (settingsIssue) return bad(`options.${settingsIssue}`);
+  if (!settings.baseURL && entry.api) settings.baseURL = entry.api;
+  if (Object.keys(settings).length) out.settings = settings;
+  const dropped = [];
+  const models = [];
+  for (const [mid, m] of Object.entries(entry.models || {})) {
+    const r = convertLegacyModel(mid, m, entry.npm, dropped);
+    if (!r.ok) return r;
+    models.push([mid, r.model]);
+  }
+  if (entry.models) out.models = Object.fromEntries(models);
+  const errs = validate({ providers: { [id]: out } });
+  if (errs.length) return bad(errs.join("; "));
   return { ok: true, entry: out, dropped };
 }
 
@@ -2691,8 +2963,8 @@ function cmdMigrate() {
   const skipped = [];
   const dropped = [];
   for (const [id, entry] of Object.entries(cfg.provider || {})) {
-    if (cfg.providers?.[id]) { skipped.push([id, `providers.${id} already exists`]); continue; }
-    const r = legacyToNative(entry);
+    if (Object.hasOwn(cfg.providers || {}, id)) { skipped.push([id, `providers.${id} already exists`]); continue; }
+    const r = legacyToNative(entry, id);
     if (!r.ok) { skipped.push([id, r.why]); continue; }
     staged.push([id, r.entry]);
     if (r.dropped?.length) dropped.push([id, r.dropped]);
@@ -2708,7 +2980,7 @@ function cmdMigrate() {
   if (!staged.length) { console.log("nothing to migrate"); return; }
   if (!apply) {
     for (const [id, e] of staged)
-      console.log(`${id}: would be migrated (npm -> package, options -> settings, ${Object.keys(e.models).length} model(s))`);
+      console.log(`${id}: would be migrated (${Object.keys(e.models || {}).length} model(s))`);
     console.log(`${staged.length} provider(s) would be migrated — nothing written (re-run with --apply)`);
     return;
   }
@@ -2737,7 +3009,7 @@ function cmdMigrate() {
     die(`the migrated config did not read back as written — restored ${disp(CFG)} from the previous content`);
   }
   for (const [id, e] of staged)
-    console.log(`${id}: migrated (package, settings, ${Object.keys(e.models).length} model(s))`);
+    console.log(`${id}: migrated (${Object.keys(e.models || {}).length} model(s))`);
   console.log(`migrated ${staged.length} provider(s) in ${disp(CFG)}`);
 }
 
@@ -2749,27 +3021,28 @@ async function cmdSetCtx(pid) {
   const { shape, entry: p } = providerShape(cfg, pid);
   if (!p) die(`unknown provider "${pid}" (see provider-sync list)`);
   const base = entryBaseURL(shape, p);
+  if (!nonblank(base)) die(`${pid}: no baseURL in config — cannot query the context window`);
   const own = credentialFor(pid, loadAuth(), cfg);
   const key = own.key || flags.key || null;
   const pr = await probeCached(base, key);
-  if (pr.kind === "auth" && own.state !== "value")
-    die(flags.key ? `${base} rejected the supplied key (HTTP 401) — check it, nothing has been written`
+  if (pr.kind === "auth")
+    die(key ? `${base} rejected the ${own.key ? "stored" : "supplied"} key (HTTP ${pr.status}) — check it, nothing has been written`
       : own.state === "unresolved"
-        ? `${base} requires auth — the key in the config is ${own.ref}, which is not set in this environment
+         ? `${base} requires auth — the key in the config is ${own.ref}, which is not set in this environment
 export it or pass it for this run: provider-sync set-ctx ${pid} --key K`
-        : `${base} needs a key that provider-sync cannot read (OpenCode ${authInDb ? "keeps credentials in its database" : "has none for " + pid})
+         : `${base} needs a key that provider-sync cannot read (OpenCode ${authInDb ? "keeps credentials in its database" : "has none for " + pid})
 pass it for this run: provider-sync set-ctx ${pid} --key K`);
-  if (pr.kind === "offline" || pr.kind === "auth") die(`cannot reach ${base}: ${pr.error || "HTTP " + pr.status}`);
+  if (pr.kind === "offline") die(`cannot reach ${base}: ${pr.error || "HTTP " + pr.status}`);
   let server;
   try { server = await fetchModels(pr, base, key); } catch (e) { die(e.message); }
-  const byId = Object.fromEntries(server.map((m) => [m.id, m]));
+  const byId = new Map(server.map((m) => [m.id, m]));
   let changed = 0;
   for (const [mid, m] of Object.entries(p.models || {})) {
-    const spec = byId[mid];
+    const spec = byId.get(serverModelID(shape, mid, m));
     if (!spec) { console.log(`  ${mid}: not on server — skipped`); continue; }
     if (spec.ctx != null) continue; // server is authoritative, nothing to ask
     const cur = m.limit?.context || 0;
-    const best = spec.native || guessCtx(mid);
+    const best = spec.native || guessCtx(spec.id);
     let ans;
     const prompt = cur && cur === best
       ? `  ${mid}: ctx = ${cur} [Enter=keep / number / 0=omit]: `
@@ -2778,18 +3051,18 @@ pass it for this run: provider-sync set-ctx ${pid} --key K`);
     catch { die("aborted (no more input) — nothing written"); }
     if (ans === "") {
       if (cur && cur === best) continue;
-      m.limit = { context: best, output: m.limit?.output || out };
+      m.limit = withContext(m.limit, best, out);
       changed++;
       continue;
     }
     if (ans === "0") { delete m.limit; changed++; }
     else if (ans === "k" || ans === "K") continue;
-    else if (/^\d+$/.test(ans)) { m.limit = { context: parseInt(ans), output: m.limit?.output || out }; changed++; }
+    else if (/^\d+$/.test(ans)) { m.limit = withContext(m.limit, parseInt(ans), out); changed++; }
     else console.log(`  invalid "${ans}" — kept`);
   }
   if (changed) {
     if (flags["dry-run"]) console.log(`dry-run: ${changed} ctx value(s) would be updated (nothing written)`);
-    else { saveCfg(cfg); reportValidate(cfg); console.log(`updated ${changed} ctx value(s)`); }
+    else { saveCfg(cfg); console.log(`updated ${changed} ctx value(s)`); }
   }
   else console.log("no changes");
 }
@@ -2811,7 +3084,7 @@ function cmdList() {
   if (target === "all" || target === "opencode") {
     if (!haveOc) opencodeAbsent("opencode  ");
     else {
-      console.log(`opencode  ${disp(CFG)}`);
+      console.log(`opencode  ${disp(CFG)} (providers in this file only)`);
       const ids = providerIds(cfg);
       if (!ids.length) console.log("  (no providers)");
       for (const id of ids) {
@@ -2882,6 +3155,69 @@ function cmdList() {
   }
 }
 
+function addCredentials(id, base, cfg, auth, { target, useHermes, useDsh }) {
+  const keyEnv = flags["key-env"];
+  if (flags.key) return { probeKey: derefKey(flags.key) };
+  if (keyEnv && process.env[keyEnv]) return { probeKey: process.env[keyEnv] };
+  const endpoint = normUrl(base);
+  const matches = (url) => nonblank(url) && normUrl(url) === endpoint;
+  const oc = providerShape(cfg, id);
+  // auth.json is keyed by id only. An existing config URL binds that key to
+  // its server; without a matching URL there is no key to borrow.
+  let ocRaw = null;
+  const ocKeys = [];
+  // Accounts on the same server can see different catalogs. The explicitly
+  // named route owns the lookup; consult URL aliases only if it doesn't match.
+  const ids = matches(entryBaseURL(oc.shape, oc.entry)) ? [id] : providerIds(cfg);
+  for (const pid of ids) {
+    const { shape, entry } = providerShape(cfg, pid);
+    if (!matches(entryBaseURL(shape, entry))) continue;
+    const raw = configApiKey(cfg, pid);
+    if (raw && raw !== "dummy") ocRaw ||= raw;
+    ocKeys.push(derefKey(raw), derefKey(auth[pid]?.key));
+  }
+
+  let hEntries = [];
+  if (useHermes && existsSync(HERMES_CFG)) {
+    try { hEntries = hermesDocs(readFileSync(HERMES_CFG, "utf8")).entries.filter((e) => e.enabled !== false && matches(e.base_url)); }
+    catch { /* an unreadable target is reported by hermesUpsert */ }
+  }
+  // OpenCode fallbacks are already handled above with endpoint matching.
+  const hKeys = hEntries.map((e) => hermesKey(e, {}, {}).key);
+  const hermesKeyed = hEntries.some((e) => !e.flow && (e.key_env || (e.api_key && e.api_key !== "dummy")));
+
+  let routes = {};
+  if (useDsh && existsSync(DSH_HOME)) {
+    try {
+      const st = dshState();
+      if (!st.error && !dshHomeOverride()) routes = dshProvidersOf(st);
+    } catch { /* an unreadable target is reported by dshUpsert */ }
+  }
+  const routeId = dshRouteAt(routes, id, base);
+  const dshKey = routeId ? dshKeyOf(routes[routeId], routeId) : {};
+
+  const requested = keyEnv && ((useHermes && hermesEnv()[keyEnv]) || (useDsh && dshResolveRef(keyEnv).key));
+  const candidates = target === "dsh" ? [dshKey.key, ...ocKeys] : target === "hermes" ? [...hKeys, ...ocKeys]
+    : [...ocKeys, ...hKeys, dshKey.key];
+  const probeKey = requested || candidates.find((k) => nonblank(k) && k !== "dummy") || candidates.find(nonblank) || null;
+  return { probeKey, ocRaw, hermesKeyed, dshKeyed: !!dshKey.ref };
+}
+
+// --key replaces the provider API key only. Other request credentials and
+// custom headers would continue to be sent by OpenCode after an endpoint move.
+function customRequestAuth(entry) {
+  if (entry?.env?.length) return "a credential env list";
+  const models = Object.values(entry?.models || {});
+  const variants = models.flatMap((m) => Object.values(m?.variants || {}));
+  for (const scope of [entry, ...models, ...variants]) {
+    if ([scope?.headers, scope?.options?.headers, scope?.settings?.headers].some((h) => h && Object.keys(h).length))
+      return "custom request headers";
+    if (scope !== entry && (scope?.apiKey || scope?.options?.apiKey || scope?.settings?.apiKey))
+      return "a model or variant API key";
+  }
+  return null;
+}
+
 async function cmdAdd(id, url) {
   let base = v1Of(url);
   const a = loadAuth();
@@ -2904,15 +3240,23 @@ async function cmdAdd(id, url) {
   // validate numeric flags before anything is probed or stored
   const out = numFlag(flags.output, 1) ?? 65536;
   const ctxFlag = numFlag(flags.ctx);
+  const target = flags.target || "all";
+  if (!["all", "opencode", "hermes", "dsh"].includes(target)) die(`bad --target "${target}" (all|opencode|hermes|dsh)`);
+  if (flags["no-hermes"] && (target === "hermes" || target === "dsh"))
+    die(`--no-hermes conflicts with --target ${target} — pick one`);
+  if (flags.profile !== undefined && target !== "all" && target !== "dsh")
+    die(`--profile is only for the dsh target — it does nothing for --target ${target}`);
+  const useHermes = !flags["no-hermes"] && (target === "all" || target === "hermes");
+  const useDsh = !flags["no-hermes"] && (target === "all" || target === "dsh");
   const storedCfg = existsSync(CFG) ? loadCfg() : null;
-  const storedKey = configApiKey(storedCfg, id); // raw: may be a {env:VAR} reference
-  // --key-env is an instruction to write that reference, not a probe hint: it
-  // must replace an existing literal key. The old key is only used to probe
-  // when the named variable is unset here.
-  let key = flags.key || (keyEnv ? `{env:${keyEnv}}` : storedKey || a[id]?.key || null);
-  const probeKey = flags.key ? derefKey(flags.key)
-    : (keyEnv ? derefKey(`{env:${keyEnv}}`) : null) || derefKey(storedKey) || derefKey(a[id]?.key) || null;
-  let pr = await probeCached(base, probeKey);
+  const credentialsFor = (url) => addCredentials(id, url, storedCfg, a, { target, useHermes, useDsh });
+  let creds = credentialsFor(base);
+  let probeKey = creds.probeKey;
+  // This is the only value authorized to replace an existing target key.
+  // In particular, a private store or a resolved env value is probe-only.
+  let keyValue = keyEnv ? `{env:${keyEnv}}` : flags.key || null;
+  let pr = await probeCached(url, probeKey);
+  base = pr.base || base;
   // an Anthropic-compatible endpoint answers neither the OpenAI listing (it
   // wants x-api-key and a version header) nor a bearer probe — it refuses both —
   // and dsh can serve it, so try the protocol dsh would name for it before
@@ -2921,9 +3265,10 @@ async function cmdAdd(id, url) {
   // `all` is the default intent and includes dsh, so it must probe the dsh-only
   // protocols just like an explicit --target dsh (only --no-hermes or an
   // OpenCode/Hermes-only target skips dsh)
-  const wantsDshProbe = !flags["no-hermes"] && (!flags.target || flags.target === "all" || flags.target === "dsh");
-  if ((pr.kind === "offline" || pr.kind === "auth") && wantsDshProbe) {
-    const alt = await probeDsh(base, "anthropic-messages", probeKey);
+  if ((pr.kind === "offline" || pr.kind === "auth") && useDsh) {
+    const alt = await probeDshCached(base, "anthropic-messages", probeKey);
+    if (alt.incomplete) die(`incomplete Anthropic model listing: ${alt.error || alt.kind}`);
+    if (alt.kind === "auth") pr = alt;
     if (alt.kind === "anthropic") {
       pr = alt;
       dshApi = "anthropic-messages";
@@ -2933,13 +3278,18 @@ async function cmdAdd(id, url) {
   // and last, Gemini: its listing has its own path (/v1beta/models), auth header
   // and model naming. A route registered with the OpenAI protocol would 404 on
   // every listing, so the protocol is part of the registration.
-  if ((pr.kind === "offline" || pr.kind === "auth") && wantsDshProbe) {
+  if ((pr.kind === "offline" || pr.kind === "auth") && useDsh) {
     for (const cand of geminiCandidates(url)) {
-      const alt = await probeDsh(cand, "google-generative-ai", probeKey);
-      if (alt.kind !== "gemini" && alt.kind !== "auth") continue;
+      const candidateCreds = normUrl(cand) === normUrl(base) ? creds : credentialsFor(cand);
+      const alt = await probeDshCached(cand, "google-generative-ai", candidateCreds.probeKey);
+      if (alt.incomplete) die(`incomplete Gemini model listing: ${alt.error || alt.kind}`);
+      if (alt.kind !== "gemini" && !(alt.kind === "auth" && (pr.kind !== "auth" || candidateCreds.probeKey))) continue;
       pr = alt;
+      creds = candidateCreds;
+      probeKey = creds.probeKey;
+      base = cand;
+      if (alt.kind === "auth") continue;
       dshApi = "google-generative-ai";
-      base = alt.base || cand;
       notes0.push("the server answers the Gemini listing — the dsh route gets api: google-generative-ai");
       break;
     }
@@ -2948,7 +3298,7 @@ async function cmdAdd(id, url) {
   if (pr.kind === "auth")
     die(probeKey ? `${base} rejected the supplied key (HTTP 401) — check the server's api key, nothing was written`
         : keyEnv ? `${base} requires auth — --key-env ${keyEnv} is not set in this environment; export it or pass --key K`
-        : key ? `${base} requires auth — the stored key is ${key}, which is not set in this environment; export it or pass --key K`
+        : envRef(creds.ocRaw) ? `${base} requires auth — the stored key is ${creds.ocRaw}, which is not set in this environment; export it or pass --key K`
         : `${base} requires auth — pass --key K (or --username U --password P for Unsloth UI)`);
   let runKey = probeKey; // credential used for this run's requests
   // the pair is never a silent no-op: when it cannot be used, the report says why
@@ -2956,35 +3306,23 @@ async function cmdAdd(id, url) {
   const loginSkip = loginGiven && pr.kind !== "unsloth"
     ? `--username/--password not used — the server was detected as ${pr.kind}, not Unsloth UI, so no login was attempted`
     : loginGiven && runKey ? "--username/--password not used — an API key is already available" : null;
-  if (loginGiven && pr.kind === "unsloth" && !runKey) {
+  const useLogin = loginGiven && pr.kind === "unsloth" && !runKey;
+  if (useLogin) {
     const r = await req(pr.root + "/api/auth/login", { method: "POST", body: { username: flags.username, password: flags.password } });
     const tok = r.json?.access_token;
-    if (!tok) die(`Unsloth login failed: HTTP ${r.status} ${r.text?.slice(0, 120)}`);
+    if (r.status < 200 || r.status >= 300 || !nonblank(tok)) die(`Unsloth login failed: HTTP ${r.status}`);
     runKey = tok; // a login token can read /v1/models without creating anything
     if (flags["dry-run"]) console.log("note: dry-run — using a temporary login token, no API key created");
-    else {
-      const k = await req(pr.root + "/api/auth/api-keys", { method: "POST", key: tok, body: { name: id } });
-      key = k.json?.api_key || k.json?.key || null;
-      if (!key) die(`failed to create Unsloth API key: ${k.text?.slice(0, 200)}`);
-      console.log(`created persistent Unsloth API key for ${id}`);
-    }
   }
   let server;
   try { server = await fetchModels(pr, base, runKey); } catch (e) { die(e.message); }
   if (!server.length) die("server returned 0 models");
-
   const notes = [];
   notes.push(...notes0);
   if (loginSkip) notes.push(loginSkip);
   const mode = flags["dry-run"] ? "report" : "write";
   // a harness is written only if it is installed on this machine; --target
   // opencode is the explicit way to create an OpenCode config where there is none
-  const target = flags.target || "all";
-  if (!["all", "opencode", "hermes", "dsh"].includes(target)) die(`bad --target "${target}" (all|opencode|hermes|dsh)`);
-  if (flags["no-hermes"] && (target === "hermes" || target === "dsh"))
-    die(`--no-hermes conflicts with --target ${target} — pick one`);
-  if (flags.profile !== undefined && target !== "all" && target !== "dsh")
-    die(`--profile is only for the dsh target — it does nothing for --target ${target}`);
   const haveOcFile = existsSync(CFG);
   // An OpenCode install with no config file is still installed: 2.x runs on
   // the models built into the binary and writes none until a provider is
@@ -2992,30 +3330,35 @@ async function cmdAdd(id, url) {
   // request to put a provider there, so it creates the file. Only a machine
   // with no OpenCode traces at all is skipped.
   const ocHere = haveOcFile || opencodeInstalled();
-  // --no-hermes keeps its documented meaning (--target opencode), so dsh is
-  // not selected either; --target names exactly what is written
-  const skipHermes = !!flags["no-hermes"] || target === "opencode" || target === "dsh";
-  const skipDsh = !!flags["no-hermes"] || target === "opencode" || target === "hermes";
-  // OpenCode and Hermes speak OpenAI-compatible HTTP; a Gemini endpoint is only
-  // servable by dsh, so the other two are reported as skipped instead of
-  // receiving an entry that would fail every request
-  const geminiOnly = dshApi === "google-generative-ai";
-  const wantOc = !geminiOnly && (target === "all" || target === "opencode") && (ocHere || target === "opencode");
-  const wantH = !geminiOnly && !skipHermes && existsSync(HERMES_CFG);
-  const wantD = !skipDsh && (target === "dsh" || existsSync(DSH_HOME));
+  const dshOnly = pr.kind === "gemini" || pr.kind === "anthropic";
+  const wantOc = !dshOnly && (target === "all" || target === "opencode") && (ocHere || target === "opencode");
+  const wantH = !dshOnly && useHermes && existsSync(HERMES_CFG);
+  const wantD = useDsh && (target === "dsh" || existsSync(DSH_HOME));
   // why a target was skipped: "not chosen" and "not installed" are different problems
-  const ocWhy = geminiOnly ? "the endpoint speaks google-generative-ai, which OpenCode's openai-compatible entry cannot serve"
+  const ocWhy = dshOnly ? `the endpoint speaks ${dshApi}, which OpenCode's openai-compatible entry cannot serve`
     : target === "opencode" || target === "all" ? (ocHere ? "" : "opencode is not installed here")
     : `not selected (--target ${target})`;
-  const hWhy = geminiOnly ? "hermes cannot serve a google-generative-ai endpoint (OpenAI-compatible only)"
+  const hWhy = dshOnly ? `hermes cannot serve a ${dshApi} endpoint (OpenAI-compatible only)`
     : flags["no-hermes"] ? "disabled with --no-hermes"
     : target === "opencode" || target === "dsh" ? `not selected (--target ${target})`
     : wantH ? "" : "hermes is not installed here";
   const dWhy = flags["no-hermes"] ? "disabled with --no-hermes"
     : target === "opencode" || target === "hermes" ? `not selected (--target ${target})`
     : wantD ? "" : "dsh is not installed here";
-  if (geminiOnly && (target === "opencode" || target === "hermes"))
-    die(`the endpoint speaks google-generative-ai — only the dsh target can serve it, so --target ${target} would write nothing`);
+  const oc = providerShape(storedCfg, id);
+  if (wantOc && normUrl(entryBaseURL(oc.shape, oc.entry)) !== normUrl(base)) {
+    const inherited = customRequestAuth(oc.entry);
+    if (inherited)
+      die(`OpenCode provider "${id}" has ${inherited} that --key cannot replace — choose another id for the new URL`);
+    if (!keyValue && !useLogin && (Object.hasOwn(a, id) || opencodeAccountIds().has(id) || (oc.entry && credentialFor(id, a, storedCfg).state !== "absent")))
+      die(`OpenCode provider "${id}" has a credential for a different URL or no bound endpoint — choose another id or supply --key or --key-env for this server`);
+  }
+  if (useLogin && !keyValue && !flags["dry-run"]) {
+    const k = await req(pr.root + "/api/auth/api-keys", { method: "POST", key: runKey, body: { name: id } });
+    keyValue = k.json?.api_key || k.json?.key;
+    if (k.status < 200 || k.status >= 300 || !nonblank(keyValue)) die(`failed to create Unsloth API key: HTTP ${k.status}`);
+    console.log(`created persistent Unsloth API key for ${id}`);
+  }
   const fresh = wantOc && !existsSync(CFG);
   const cfg = wantOc ? loadCfgOrEmpty() : { provider: {} };
   // the provider is updated in the shape its entry already uses; a new one
@@ -3034,11 +3377,10 @@ async function cmdAdd(id, url) {
   if (visibleOc.hidden.length) notes.push(`${visibleOc.hidden.length} model(s) hidden by provider-sync remove`);
   if (visibleH.hidden.length) notes.push(`hermes: ${visibleH.hidden.length} model(s) hidden by provider-sync remove`);
   if (visibleD.hidden.length) notes.push(`dsh: ${visibleD.hidden.length} model(s) hidden by provider-sync remove`);
-  const ctxMap = await resolveCtxs(visibleOc.server, { ctxFlag, mode, notes, existing: Object.keys(oldProv.models || {}) });
+  const ctxMap = await resolveCtxs(visibleOc.server, { ctxFlag, mode, notes, existing: oldProv.models || {}, shape });
   const res = reconcile(oldProv.models || {}, visibleOc.server, { out, ctxMap, notes, shape });
   // --key stores a literal secret; --key-env stores a {env:VAR} reference so the
   // secret stays out of a file that people commit
-  const keyValue = key ? key : keyEnv ? `{env:${keyEnv}}` : null;
   const keyWhere = keyValue ? configApiKeyPaths(cfg, id) : [];
   const { entry: prov } = upsertOpencodeProvider(
     cfg,
@@ -3057,13 +3399,16 @@ async function cmdAdd(id, url) {
   const dmodels = visibleD.server.filter((m) => !m.skip).map((m) => ({ id: m.id, ctx: m.ctx ?? null, input: m.input ?? null }));
   // the raw value matters here: {env:VAR} stays a reference, which hermesUpsert
   // turns into key_env instead of copying OpenCode's syntax
-  const hkey = key || configApiKey(cfg, id) || a[id]?.key || keyValue;
+  const hkey = keyValue || (creds.hermesKeyed ? null : creds.ocRaw);
   const hmodel = flags.model || hmodels[0]?.id || null;
-  const hargs = { name: prov.name, base, key: hkey, keyName: hermesProviderKey(id), model: hmodel, models: hmodels };
+  const hargs = { name: prov.name, base, key: hkey, replaceKey: !!keyValue, keyName: hermesProviderKey(id), model: hmodel, models: hmodels };
   // dsh has its own credential store; the same raw key value is passed so an
   // {env:VAR} reference stays a reference (apiKeyEnv) instead of becoming a
   // literal secret in .credentials.yaml
-  const dargs = { id, name: prov.name, base, api: dshApi, keyRaw: hkey, keyFlag: flags.key || null, keyEnvFlag: keyEnv || null, models: dmodels, create: wantD };
+  const dkey = keyValue || (creds.dshKeyed ? null : creds.ocRaw);
+  const dargs = {
+    id, name: prov.name, base, api: dshApi, keyRaw: dkey, keyFlag: keyValue, keyEnvFlag: envRef(keyValue), models: dmodels, create: wantD,
+  };
   const nModels = Object.keys(prov.models).length;
   // every target is reported afterwards: what was written and what was skipped, and why
   const ocLine = (verb) => wantOc
@@ -3092,32 +3437,14 @@ async function cmdAdd(id, url) {
     if (!wantD) return `skipped — ${dWhy}`;
     if (dshSkip(r)) return "skipped — dsh was not written";
     if (!r.store) return "no change (no key to store)";
-    const what = r.store === "dummy" ? `set to "dummy" (the server needs no auth)` : "stored";
+    const what = r.store === "dummy" ? `set to "dummy" (no key provided for this route)` : "stored";
     return `key "${r.ref}" ${dry ? "would be " + what : what}`;
   };
-  let hres = { status: "off", why: hWhy };
-  if (wantH) hres = hermesUpsert({ ...hargs, dryRun: true });
-  let ddres = { status: "off", why: dWhy };
-  if (wantD) {
-    try { ddres = dshUpsert({ ...dargs, dryRun: true }); }
-    catch (e) { ddres = { status: "error", why: e.message }; }
-  }
-
-  if (flags["dry-run"]) {
-    console.log("dry-run: nothing written. Would write:");
-    console.log(`  opencode  ${disp(CFG)}  ${ocLine("would be written")}`);
-    console.log(`  keys      ${keyValue ? disp(CFG) : disp(AUTH)}  ${keysLine("would be written")}`);
-    console.log(`  hermes    ${disp(HERMES_CFG)}  ${hermesLine(hres, "would be ")}`);
-    console.log(`  dsh       ${disp(ddres.file || DSH_HOME)}  ${dshLine(ddres, "would be ")}`);
-    console.log(`  dsh-keys  ${disp(DSH_STORE)}  ${dshKeysLine(ddres, true)}`);
-    if (ddres.note) console.log("      note: " + ddres.note);
-    return;
-  }
-  if (wantOc) {
+  const dryRun = !!flags["dry-run"];
+  if (wantOc && !dryRun) {
     saveCfg(cfg);
     if (fresh) console.log(`created ${CFG}`);
-    if (!reportValidate(cfg)) process.exitCode = 1;
-    else console.log(`OK — ${nModels} models in ${id}`);
+    console.log(`OK — ${nModels} models in ${id}`);
     if (keyValue) {
       // read the file back: a key we cannot see in the file is a key OpenCode
       // cannot use, and claiming success would be a lie
@@ -3129,21 +3456,27 @@ async function cmdAdd(id, url) {
         console.log(`note: stored in the config instead of ${disp(authBackend.dbPath || "the database")}: OpenCode 2.x keeps its own credentials in that database and this build cannot write it without an interactive login`);
     }
   }
+  let hres = { status: "off", why: hWhy };
   if (wantH)
-    try { hres = hermesUpsert({ ...hargs, dryRun: false }); }
+    try { hres = hermesUpsert({ ...hargs, dryRun }); }
     catch (e) { hres = { status: "error", why: `cannot write ${disp(HERMES_CFG)}: ${e.message}` }; }
   let dres = { status: "off", why: dWhy };
   if (wantD) {
-    try { dres = dshUpsert({ ...dargs, dryRun: false }); }
+    try { dres = dshUpsert({ ...dargs, dryRun }); }
     catch (e) { dres = { status: "error", why: e.message }; }
   }
   if (dres.note) console.log("  note: " + dres.note);
-  console.log("written:");
-  console.log(`  opencode  ${disp(CFG)}  ${ocLine("")}`);
-  console.log(`  keys      ${keyValue ? disp(CFG) : disp(AUTH)}  ${keysLine("")}`);
-  console.log(`  hermes    ${disp(HERMES_CFG)}  ${hermesLine(hres, "")}`);
-  console.log(`  dsh       ${disp(dres.file || DSH_HOME)}  ${dshLine(dres, "")}`);
-  console.log(`  dsh-keys  ${disp(DSH_STORE)}  ${dshKeysLine(dres, false)}`);
+  console.log(dryRun ? "dry-run: nothing written. Would write:" : "written:");
+  console.log(`  opencode  ${disp(CFG)}  ${ocLine(dryRun ? "would be written" : "")}`);
+  console.log(`  keys      ${disp(CFG)}  ${keysLine(dryRun ? "would be written" : "")}`);
+  console.log(`  hermes    ${disp(HERMES_CFG)}  ${hermesLine(hres, dryRun ? "would be " : "")}`);
+  console.log(`  dsh       ${disp(dres.file || DSH_HOME)}  ${dshLine(dres, dryRun ? "would be " : "")}`);
+  console.log(`  dsh-keys  ${disp(DSH_STORE)}  ${dshKeysLine(dres, dryRun)}`);
+  const refusal = target === "dsh" && wantD ? dres.why : target === "hermes" && wantH ? hres.why : null;
+  if (refusal) {
+    console.error(`error: ${target} add refused — ${refusal}`);
+    process.exitCode = 1;
+  }
 }
 
 // ---------- remove / restore ----------
@@ -3162,13 +3495,24 @@ function opencodeBases(cfg, id) {
   return out;
 }
 
+// Prefer a route explicitly named by the user. On another harness the same
+// endpoint can have a different name; do not guess between several matches.
+function removalIds(target, catalog, id, wanted, force) {
+  if (catalog.has(id)) return [id];
+  const found = [];
+  for (const [name, bases] of catalog)
+    if ([...bases].some((base) => wanted.has(normUrl(base)))) found.push(name);
+  if (found.length > 1 && !force)
+    die(`several ${target} routes match the endpoint (${found.join(", ")}) — name the route with --target ${target} or pass --force`);
+  return found;
+}
+
 // Hermes entries for a removal: match the id/key/name, then follow those
 // matches to every entry pointing at the same server, because Hermes reads both
 // surfaces and a removal must not leave a second copy behind under another name.
 // A pure base-URL match with several hits is ambiguous and needs --force.
 function hermesMatches(h, id, bases) {
-  const direct = h.entries.filter((e) =>
-    e.key === id || e.name === id || (/^https?:\/\//i.test(id) && normUrl(e.base_url) === normUrl(id)));
+  const direct = h.entries.filter((e) => e.key === id || e.name === id);
   const wanted = new Set([...bases].map(normUrl));
   if (!direct.length) {
     const byBase = h.entries.filter((e) => e.base_url && wanted.has(normUrl(e.base_url)));
@@ -3188,48 +3532,29 @@ function hermesMatches(h, id, bases) {
   return { entries: [...direct, ...byBase], byBase: false, baseMatches: byBase };
 }
 
-// the top-level `model:` block Hermes routes with; provider-sync never edits it
-function hermesTopRefs(text) {
-  const lines = text.split(/\r?\n/);
-  const start = lines.findIndex((l) => /^model:\s*$/.test(l));
-  const out = { provider: null, defaultModel: null, fallbacks: [] };
-  if (start < 0) return out;
-  let inFallbacks = false;
-  for (let i = start + 1; i < lines.length; i++) {
-    const l = lines[i];
-    if (l.trim() && l.length - l.trimStart().length === 0) break;
-    const lm = l.match(/^\s+-\s*(.+?)\s*$/);
-    if (lm) { if (inFallbacks) out.fallbacks.push(deq(lm[1])); continue; }
-    const m = l.match(/^\s+([A-Za-z_]+):\s*(.*?)\s*$/);
-    if (!m) continue;
-    inFallbacks = m[1] === "fallback_providers";
-    if (m[1] === "provider") out.provider = deq(m[2]);
-    else if (m[1] === "default") out.defaultModel = deq(m[2]);
-    else if (inFallbacks && /^\[/.test(m[2]))
-      out.fallbacks = m[2].replace(/^\[|\]$/g, "").split(",").map((s) => deq(s.trim())).filter(Boolean);
-  }
-  return out;
-}
-
 // references that would dangle if this id (provider removal) or these model
 // ids (model removal) disappeared. Removing them without --force is refused.
-function danglingRefs({ cfg, hermesText, hMatches, id, models, haveOc, haveH }) {
+function danglingRefs({ cfg, hermesText, hMatches, ocIds, ocModelRefs, models }) {
   const refs = [];
-  if (haveOc && cfg) {
+  if (cfg) {
     for (const key of ["model", "small_model"]) {
       const v = cfg[key];
       if (typeof v !== "string") continue;
-      if (!models.length ? v.startsWith(id + "/") : models.some((m) => v === `${id}/${m}`))
+      if (models.length ? ocModelRefs.has(v) : ocIds.some((id) => v.startsWith(id + "/")))
         refs.push(`opencode ${key} = ${v}`);
     }
   }
-  if (haveH && hermesText) {
-    const t = hermesTopRefs(hermesText);
+  if (hermesText && hMatches.entries.length) {
+    const t = hermesRoutingRefs(hermesText);
+    const names = new Set(hMatches.entries.flatMap((e) => [e.key, e.name]).filter(Boolean));
+    for (const row of t.fallbacks)
+      if (names.has(row.provider) && (!models.length || models.includes(row.model)))
+        refs.push(`hermes ${row.path} contains ${row.provider}${row.model ? "/" + row.model : ""}`);
     if (!models.length) {
-      if (t.provider === id) refs.push(`hermes model.provider = ${id}`);
-      if (t.fallbacks.includes(id)) refs.push(`hermes model.fallback_providers contains ${id}`);
+      if (names.has(t.provider)) refs.push(`hermes model.provider = ${t.provider}`);
     } else {
-      if (t.defaultModel && models.includes(t.defaultModel)) refs.push(`hermes model.default = ${t.defaultModel}`);
+      if ((!t.provider || names.has(t.provider)) && t.defaultModel && models.includes(t.defaultModel))
+        refs.push(`hermes model.default = ${t.defaultModel}`);
       for (const e of hMatches.entries)
         if (e.model && models.includes(e.model))
           refs.push(`hermes ${e.section}/${e.name} default_model = ${e.model}`);
@@ -3238,37 +3563,24 @@ function danglingRefs({ cfg, hermesText, hMatches, id, models, haveOc, haveH }) 
   return refs;
 }
 
-// the credentials a provider removal would purge, plus the refs a surviving
-// route still names. The dry-run report and the real purge share this, so the
-// two cannot disagree about what would be removed.
-function dshPurgeArgs({ id, dPlan }) {
-  const refs = [], records = [];
-  const keepRefs = new Set();
-  if (dPlan.entry && typeof dPlan.entry.apiKeyEnv === "string" && dPlan.entry.apiKeyEnv)
-    refs.push(dPlan.entry.apiKeyEnv);
-  if (/^[a-z][a-z0-9-]*$/.test(id)) records.push(`${DSH_RECORD_SCOPE}/${id}`);
-  for (const p of Object.values(dPlan.providers || {}))
-    if (p && typeof p === "object" && typeof p.apiKeyEnv === "string" && p.apiKeyEnv) keepRefs.add(p.apiKeyEnv);
-  if (existsSync(DSH_STORE)) {
+// Use the actual ids removed from this patch, not a CLI alias. A batch sees
+// all surviving routes at once, irrespective of entry order or --dry-run.
+export function dshPurgeArgs({ id, dPlan, entries = [[id, dPlan.entry]] }) {
+  const refs = new Set(), records = new Set();
+  const users = dshCredentialUsers(dPlan.file, dPlan.providers);
+  for (const [pid, entry] of entries) {
     try {
-      const store = parseDshStore(readFileSync(DSH_STORE, "utf8"));
-      for (const [k, rec] of store.records)
-        if (k !== `${DSH_RECORD_SCOPE}/${id}`) for (const n of rec.env || []) keepRefs.add(n);
-    } catch { /* an unreadable store is reported, never guessed at */ }
+      const ref = dshRouteRef(entry);
+      if (ref) refs.add(ref);
+    } catch { users.errors.push(disp(dPlan.file)); }
+    const record = dshRecordKey(pid);
+    if (record) records.add(record);
   }
-  // the store is shared by every profile: a ref another profile names is
-  // still in use even when the profile being edited no longer mentions it
-  const otherProfiles = dshProfileRefs({ skip: dPlan.file });
-  for (const r of otherProfiles.refs) keepRefs.add(r);
-  if (otherProfiles.errors.length) {
-    for (const r of refs) keepRefs.add(r);
-    console.error(`note: cannot read ${otherProfiles.errors.join("; ")} — keeping credentials that may be in use`);
-  }
-  return { refs, records, keepRefs };
+  return { refs, records, keepRefs: users.refs, keepRecords: users.records, errors: users.errors };
 }
 
 function cmdRemove(id) {
-  const models = asList(flags.model).filter(Boolean);
+  const models = asList(flags.model);
   const target = flags.target || "all";
   if (!["all", "opencode", "hermes", "dsh"].includes(target)) die(`bad --target "${target}" (all|opencode|hermes|dsh)`);
   if (flags.profile !== undefined && target !== "all" && target !== "dsh")
@@ -3293,48 +3605,65 @@ function cmdRemove(id) {
   const cfg = haveOc ? loadCfg() : null;
   const hermesText = haveH ? readFileSync(HERMES_CFG, "utf8") : null;
   const h = hermesText ? hermesDocs(hermesText) : null;
-  // captured before anything is staged: once the entry is deleted the config no
-  // longer knows the server, and the tombstone would lose its base URL
-  const ocBases = opencodeBases(cfg, id);
-  const bases = new Set(ocBases);
+  const dsh = haveD ? dshState() : null;
+  const dNote = dsh?.kind === "empty" ? dsh.note || "no profile and no settings.yaml"
+    : dsh?.error || (haveD && dshHomeOverride()?.why) || null;
+  const dProviders = dsh && !dNote ? dshProvidersOf(dsh) : {};
+  const ocRoutes = new Map(providerIds(cfg).map((pid) => [pid, opencodeBases(cfg, pid)]));
+  const dRoutes = new Map(Object.entries(dProviders).map(([pid, p]) => [pid, p?.baseURL ? [p.baseURL] : []]));
+  // Resolve the identity across selected harnesses before staging anything.
+  const bases = new Set([...(ocRoutes.get(id) || []), ...(dRoutes.get(id) || [])]);
+  if (/^https?:\/\//i.test(id)) bases.add(id);
   const hm = h ? hermesMatches(h, id, bases) : { entries: [], byBase: false };
   // a `providers:` entry the parser could not read is not silently absent: the
   // user asked to remove this id, and pretending it does not exist would be a
   // false success. It stays untouched and is reported (exit non-zero).
-  const badHermes = h
-    ? h.docs.flatMap((d) => (d.unparsedEntries || []).map((u) => ({ ...u, section: d.section })))
-        .filter((u) => u.key === id)
-    : [];
+  const badHermes = h ? h.docs.flatMap((d) =>
+    d.error ? [{ key: id, note: d.error }] : d.unparsedEntries.filter((u) => u.key === id)) : [];
   const flowModelEntries = models.length ? hm.entries.filter((e) => e.flow) : [];
   const hFlowBlocked = flowModelEntries.length > 0;
   if (hm.byBase && hm.entries.length > 1 && !force)
     die(`${id} is not a Hermes entry name, and ${hm.entries.length} Hermes entries point at ${[...bases].join(", ")} — name the provider or pass --force`);
+  if (!hm.byBase && !force && new Set(hm.entries.map((e) => e.section)).size < hm.entries.length)
+    die(`several Hermes entries in one surface match "${id}" — name a unique route or pass --force`);
   for (const e of hm.entries) if (e.base_url) bases.add(e.base_url);
-
-  const refs = danglingRefs({ cfg, hermesText, hMatches: hm, id, models, haveOc, haveH });
-  if (refs.length && !force)
-    die(`${refs.join("; ")} would dangle — re-run with --force to remove anyway, or point it at another provider first`);
-  if (refs.length) console.error(`note: removing ${id} anyway — ${refs.join("; ")} will point at a missing provider`);
-
+  const wanted = new Set([...bases].map(normUrl));
+  const ocIds = removalIds("opencode", ocRoutes, id, wanted, force);
+  const dIds = removalIds("dsh", dRoutes, id, wanted, force);
+  for (const pid of ocIds) for (const base of ocRoutes.get(pid)) bases.add(base);
+  if (new Set([...bases].map(normUrl)).size > 1 && !force)
+    die(`${id} matches different server URLs — choose a single --target or pass --force`);
   // ---- stage OpenCode ----
   let ocChanged = 0;
+  const ocModelRefs = new Set(ocIds.flatMap((pid) => models.map((m) => `${pid}/${m}`)));
   if (haveOc) {
-    for (const [key, shape] of [["provider", "legacy"], ["providers", "native"]]) {
-      const entry = cfg[key]?.[id];
+    for (const key of ["provider", "providers"]) for (const pid of ocIds) {
+      const entry = cfg[key]?.[pid];
       if (!entry || typeof entry !== "object") continue;
       if (models.length) {
-        for (const m of models) if (entry.models && Object.prototype.hasOwnProperty.call(entry.models, m)) { delete entry.models[m]; ocChanged++; }
+        for (const [name, model] of Object.entries(entry.models || {})) {
+          const upstream = serverModelID(key === "providers" ? "native" : "legacy", name, model);
+          if (!models.includes(name) && !models.includes(upstream)) continue;
+          ocModelRefs.add(`${pid}/${name}`);
+          delete entry.models[name];
+          ocChanged++;
+        }
       } else {
-        delete cfg[key][id];
+        delete cfg[key][pid];
         ocChanged++;
       }
     }
     if (!models.length && Array.isArray(cfg.disabled_providers)) {
       const before = cfg.disabled_providers.length;
-      cfg.disabled_providers = cfg.disabled_providers.filter((x) => x !== id);
+      cfg.disabled_providers = cfg.disabled_providers.filter((x) => x !== id && !ocIds.includes(x));
       ocChanged += before - cfg.disabled_providers.length;
     }
   }
+
+  const refs = danglingRefs({ cfg, hermesText, hMatches: hm, ocIds, ocModelRefs, models });
+  if (refs.length && !force)
+    die(`${refs.join("; ")} would dangle — re-run with --force to remove anyway, or point it at another provider first`);
+  if (refs.length) console.error(`note: removing ${id} anyway — ${refs.join("; ")} will point at a missing provider`);
 
   // ---- stage Hermes (both surfaces, bottom-up) ----
   let hChanged = 0, hRemovedEntries = 0;
@@ -3361,9 +3690,8 @@ function cmdRemove(id) {
         // leave them dangling under an inline empty scalar (invalid YAML).
         if (d.unparsed) continue;
         if (!d.entries.length || !d.entries.every((e) => removed.has(e))) continue;
-        const re = d.section === "providers" ? /^providers:(\s*\{\})?\s*$/ : /^custom_providers:(\s*\[\])?\s*$/;
-        const hi = hLines.findIndex((l) => re.test(l));
-        if (hi >= 0) hLines[hi] = d.section === "providers" ? "providers: {}" : "custom_providers: []";
+        const hi = hLines.findIndex((l) => l.startsWith(d.section + ":"));
+        if (hi >= 0) hLines[hi] = replaceFieldValue(hLines[hi], d.form === "dict" ? "{}" : "[]");
       }
     }
   }
@@ -3373,38 +3701,23 @@ function cmdRemove(id) {
   // and no list there is nothing provider-sync can delete, so the tombstone is
   // the only thing recorded.
   let dChanged = 0, dRemoved = 0;
-  let dPlan = { st: null, providers: null, entry: null, file: null, base: null, note: null };
-  if (haveD) {
-    const st = dshState();
-    if (st.kind === "empty") dPlan.note = st.note || "no profile and no settings.yaml";
-    else if (st.error) dPlan.note = st.error;
-    else if (dshHomeOverride()) dPlan.note = dshHomeOverride().why;
-    else {
-      const providers = dshProvidersOf(st);
-      const p = providers[id];
-      dPlan.st = st;
-      dPlan.file = st.file;
-      if (p && typeof p === "object") {
-        dPlan.entry = p;
-        dPlan.base = typeof p.baseURL === "string" ? p.baseURL : null;
-        if (models.length) {
-          if (Array.isArray(p.models)) {
-            const kept = p.models.filter((m) => !models.includes(m?.id));
-            const n = p.models.length - kept.length;
-            if (n) { providers[id] = { ...p, models: kept }; dChanged += n; dPlan.providers = providers; }
-          }
-        } else {
-          delete providers[id];
-          dChanged = 1;
-          dRemoved = 1;
-          dPlan.providers = providers;
-        }
-      }
+  const dPlan = { st: dsh, providers: dProviders, file: dsh?.file };
+  const dEntries = dIds.map((pid) => [pid, dProviders[pid]]);
+  for (const [pid, p] of dEntries) {
+    if (models.length) {
+      if (!Array.isArray(p.models)) continue;
+      const kept = p.models.filter((m) => !models.includes(m?.id));
+      dChanged += p.models.length - kept.length;
+      dProviders[pid] = { ...p, models: kept };
+    } else {
+      delete dProviders[pid];
+      dRemoved++;
+      dChanged++;
     }
   }
 
   // ---- purge plan (reported by dry-run, executed after the config writes) ----
-  const purgeArgs = haveD && dRemoved && flags["purge-credentials"] ? dshPurgeArgs({ id, dPlan }) : null;
+  const purgeArgs = dRemoved && flags["purge-credentials"] ? dshPurgeArgs({ entries: dEntries, dPlan }) : null;
 
   // ---- report the plan ----
   const ocUnit = models.length ? `${ocChanged} model(s)` : `${ocChanged} entr${ocChanged === 1 ? "y" : "ies"}`;
@@ -3413,14 +3726,17 @@ function cmdRemove(id) {
   console.log(`remove ${id}${models.length ? ` --model ${models.join(", ")}` : ""}:`);
   console.log(`  opencode  ${disp(CFG)}  ${ocChanged ? `${ocUnit} would be removed` : "nothing to remove"}`);
   console.log(`  hermes    ${disp(HERMES_CFG)}  ${hChanged ? `${hUnit} would be removed` : hFlowBlocked ? `entry ${flowModelEntries.map((e) => `"${e.name}"`).join(", ")} skipped — a flow-style entry (one line in braces) cannot have its models rewritten` : badHermes.length ? `entry ${badHermes.map((u) => `"${u.key}"`).join(", ")} skipped — ${badHermes[0].note}` : "nothing to remove"}`);
-  console.log(`  dsh       ${disp(DSH_HOME)}  ${dChanged ? `${dUnit} would be removed` : dPlan.note ? `nothing to remove (${dPlan.note})` : "nothing to remove"}`);
-  if (badHermes.length) process.exitCode = 1;
+  console.log(`  dsh       ${disp(DSH_HOME)}  ${dChanged ? `${dUnit} would be removed` : dNote ? `nothing to remove (${dNote})` : "nothing to remove"}`);
+  if (badHermes.length) {
+    if (hChanged || hFlowBlocked) console.log(`  hermes    skipped — ${badHermes[0].note}`);
+    process.exitCode = 1;
+  }
   if (!apply) {
     if (purgeArgs) {
       try {
         const plan = dshStorePurge({ ...purgeArgs, dryRun: true });
         if (plan.removed.length) console.log(`  dsh-keys  would remove ${plan.removed.join(", ")} from ${disp(DSH_STORE)}`);
-        for (const r of plan.kept) console.log(`  dsh-keys  ${r} still used by another route — kept`);
+        for (const r of plan.kept) console.log(`  dsh-keys  ${r} ${plan.uninspected ? "may be in use" : "still used by another route"} — kept`);
         if (!plan.removed.length && !plan.kept.length) console.log("  dsh-keys  nothing to purge");
       } catch (e) {
         console.log(`  dsh-keys  cannot plan the purge — ${e.message}`);
@@ -3432,21 +3748,34 @@ function cmdRemove(id) {
 
   // ---- write, with rollback of every file if a later write fails ----
   const originals = new Map();
-  const remember = (f) => { if (!originals.has(f)) originals.set(f, readFileSync(f, "utf8")); };
+  const remember = (f) => { if (!originals.has(f)) originals.set(f, snapshotFile(f)); };
   const targets = [];
-  if (haveOc) targets.push({ target: "opencode", base: [...ocBases][0] || null });
-  if (haveH && !hFlowBlocked) targets.push({ target: "hermes", base: hm.entries.find((e) => e.base_url)?.base_url || [...bases][0] || null });
-  if (haveD && dPlan.providers) targets.push({ target: "dsh", base: dPlan.base });
+  const targetRoutes = (target, routes) => {
+    if (routes.length) {
+      for (const [provider, base] of routes) targets.push({ target, provider, base });
+    } else {
+      // Even if this target has not imported the provider yet, mesh must
+      // honour the same exclusion when it is first added here.
+      for (const base of bases.size ? bases : [null]) targets.push({ target, provider: id, base });
+    }
+  };
+  if (haveOc) targetRoutes("opencode", ocIds.flatMap((pid) => {
+    const urls = ocRoutes.get(pid);
+    return Array.from(urls.size ? urls : [null], (base) => [pid, base]);
+  }));
+  if (haveH && !hFlowBlocked && !badHermes.length)
+    targetRoutes("hermes", hm.entries.map((e) => [e.key || e.name, e.base_url]));
+  if (haveD && !dNote && (dEntries.length || bases.size))
+    targetRoutes("dsh", dEntries.map(([pid, p]) => [pid, p.baseURL]));
   let purged = { removed: [], kept: [] };
   try {
     if (haveOc && ocChanged) {
       remember(CFG);
       saveCfg(cfg);
-      reportValidate(cfg);
     }
     if (haveH && hChanged) {
       remember(HERMES_CFG);
-      writeHermesCfg(hLines, h.eol, { entries: h.entries.length - hRemovedEntries });
+      writeHermesCfg(hLines, h.eol, { entries: h.entries.length - hRemovedEntries, allowErrors: h.docs.filter((d) => d.error).map((d) => d.section) });
     }
     if (haveD && dChanged) {
       remember(dPlan.file);
@@ -3455,71 +3784,92 @@ function cmdRemove(id) {
     }
     // keys go last and only for a provider removal the user asked to purge; a
     // ref any surviving route still names is kept even with --purge-credentials
-    if (purgeArgs) purged = dshStorePurge(purgeArgs);
+    if (purgeArgs)
+      purged = dshStorePurge({ ...purgeArgs, beforeWrite: (before) => originals.set(DSH_STORE, before) });
     // tombstones last: they are what keeps the next sync honest
     let state = readState();
     const beforeState = JSON.stringify(state);
     for (const t of targets) {
-      if (models.length) state = excludeModels(state, { target: t.target, provider: id, baseURL: t.base, models });
-      else if (!flags["keep-exclusions"]) {
-        state = dropProvider(state, { target: t.target, provider: id });
-        for (const b of bases) state = dropProvider(state, { target: t.target, provider: id, baseURL: b });
-      }
+      const query = { target: t.target, provider: t.provider, baseURL: t.base };
+      if (models.length) state = excludeModels(state, { ...query, models });
+      else if (!flags["keep-exclusions"]) state = dropProvider(state, query);
     }
-    if (JSON.stringify(state) !== beforeState) writeState(state);
+    if (JSON.stringify(state) !== beforeState) {
+      remember(STATE_FILE);
+      writeState(state);
+    }
   } catch (e) {
-    for (const [f, text] of originals) { try { atomicWrite(f, text); } catch {} }
+    for (const [f, before] of originals) {
+      try { restoreFile(f, before); }
+      catch (err) { console.error(`error: could not roll back ${disp(f)}: ${err.message}`); }
+    }
     throw e;
   }
   if (ocChanged) console.log(`  opencode  removed ${models.length ? `${ocChanged} model(s)` : `${ocChanged} entr${ocChanged === 1 ? "y" : "ies"}`}`);
   if (hChanged) console.log(`  hermes    removed ${models.length ? `${hChanged} model(s)` : `${hChanged} entr${hChanged === 1 ? "y" : "ies"}`}`);
   if (dChanged) console.log(`  dsh       removed ${models.length ? `${dChanged} model(s)` : `${dChanged} entr${dChanged === 1 ? "y" : "ies"}`}`);
   if (purged.removed.length) console.log(`  dsh-keys  removed ${purged.removed.join(", ")} from ${disp(DSH_STORE)}`);
-  for (const r of purged.kept) console.log(`  dsh-keys  ${r} still used by another route — kept`);
+  for (const r of purged.kept) console.log(`  dsh-keys  ${r} ${purged.uninspected ? "may be in use" : "still used by another route"} — kept`);
   if (flags["purge-credentials"] && !purged.removed.length && !purged.kept.length && haveD)
     console.log("  dsh-keys  nothing to purge");
-  if (models.length) console.log(`  state     ${disp(STATE_FILE)}  excluded ${models.join(", ")} for ${targets.map((t) => t.target).join(", ") || "no harness"}`);
+  if (models.length) console.log(`  state     ${disp(STATE_FILE)}  excluded ${models.join(", ")} for ${[...new Set(targets.map((t) => t.target))].join(", ") || "no harness"}`);
   else console.log(`  state     ${disp(STATE_FILE)}  tombstones for ${id} ${flags["keep-exclusions"] ? "kept (--keep-exclusions)" : "cleared"}`);
   console.log("done");
 }
 
-// read-only lookup of the server URLs each harness currently knows for an id.
-// restore uses them to find tombstones written under a former provider name:
-// the state matcher accepts either the provider id or the server URL.
-function restoreBases(id, targets) {
-  const out = new Map(targets.map((t) => [t, new Set()]));
-  let cfg = null;
-  if (out.has("opencode") && existsSync(CFG)) {
+// Read the current names and endpoints; older state files can carry only a
+// harness-local name. An unreadable harness must not block a state-only restore.
+function restoreSelectors(id, targets, state) {
+  const routes = new Map(targets.map((t) => [t, []]));
+  if (routes.has("opencode") && existsSync(CFG)) {
     try {
       const { text } = parseJsonc(readFileSync(CFG, "utf8"));
-      const p = JSON.parse(text);
-      if (p && typeof p === "object" && !Array.isArray(p)) cfg = p;
-    } catch { /* a config restore cannot read must not block the state-only command */ }
-  }
-  const ocBases = opencodeBases(cfg, id);
-  for (const b of ocBases) out.get("opencode").add(b);
-  let h = null;
-  if (out.has("hermes") && existsSync(HERMES_CFG)) {
-    try { h = hermesDocs(readFileSync(HERMES_CFG, "utf8")); } catch { /* same: state-only */ }
-  }
-  if (h) for (const e of hermesMatches(h, id, ocBases).entries)
-    if (e.base_url) out.get("hermes").add(e.base_url);
-  if (out.has("dsh") && existsSync(DSH_HOME)) {
-    try {
-      const st = dshState();
-      if (st.kind !== "empty" && !st.error) {
-        const wanted = new Set([...out.get("opencode"), ...out.get("hermes")].map(normUrl));
-        for (const [pid, p] of Object.entries(st.providers || {}))
-          if (p && typeof p === "object" && p.baseURL && (pid === id || wanted.has(normUrl(p.baseURL))))
-            out.get("dsh").add(p.baseURL);
+      const cfg = JSON.parse(text);
+      for (const pid of providerIds(cfg)) {
+        const { shape, entry } = providerShape(cfg, pid);
+        const base = entryBaseURL(shape, entry);
+        if (nonblank(base)) routes.get("opencode").push([pid, base]);
       }
+    } catch { /* fall back to recorded ids and URLs */ }
+  }
+  if (routes.has("hermes") && existsSync(HERMES_CFG)) {
+    try {
+      for (const e of hermesDocs(readFileSync(HERMES_CFG, "utf8")).entries)
+        for (const name of new Set([e.key, e.name])) if (name && e.base_url) routes.get("hermes").push([name, e.base_url]);
     } catch { /* same: state-only */ }
   }
-  return out;
+  if (routes.has("dsh") && existsSync(DSH_HOME)) {
+    try {
+      const ov = dshHomeOverride();
+      if (ov && flags.profile !== undefined) dshProfile(); // still validate an explicitly named profile
+      const live = ov ? ov.parsed : dshState().parsed;
+      if (live && !live.error && !live.disabled) for (const [pid, p] of Object.entries(live.providers || {}))
+        if (nonblank(p?.baseURL)) routes.get("dsh").push([pid, p.baseURL]);
+    } catch { /* same: state-only */ }
+  }
+  const direct = new Map();
+  const known = new Set(/^https?:\/\//i.test(id) ? [normUrl(id)] : []);
+  for (const [target, local] of routes) {
+    const urls = new Set(local.filter(([name]) => name === id).map(([, base]) => normUrl(base)));
+    direct.set(target, urls);
+    for (const base of urls) known.add(base);
+  }
+  if (!known.size)
+    for (const e of state.excluded) if (routes.has(e.target) && e.provider === id && e.baseURL) known.add(normUrl(e.baseURL));
+
+  const selectors = new Map();
+  for (const [target, local] of routes) {
+    // A name reused for different servers does not identify an endpoint in
+    // another harness. There, only the user's exact id can match.
+    const urls = known.size === 1 ? known : direct.get(target);
+    const names = new Set([id, ...local.filter(([, base]) => urls.has(normUrl(base))).map(([name]) => name)]);
+    selectors.set(target, [...Array.from(names, (provider) => ({ provider })), ...Array.from(urls, (baseURL) => ({ baseURL }))]);
+  }
+  return selectors;
 }
 
 function cmdRestore(id) {
-  const models = asList(flags.model).filter(Boolean);
+  const models = asList(flags.model);
   const target = flags.target || "all";
   if (!["all", "opencode", "hermes", "dsh"].includes(target)) die(`bad --target "${target}" (all|opencode|hermes|dsh)`);
   if (flags.profile !== undefined && target !== "all" && target !== "dsh")
@@ -3530,15 +3880,14 @@ function cmdRestore(id) {
   const before = readState();
   let state = before;
   const found = [];
-  const bases = restoreBases(id, targets);
+  const selectors = restoreSelectors(id, targets, before);
+  const modelCount = (s) => s.excluded.reduce((n, e) => n + e.models.length, 0);
   for (const t of targets) {
-    const urls = bases.get(t);
-    const n = hiddenCount(state, { target: t, provider: id });
-    const byBase = [...urls].some((baseURL) => hiddenCount(state, { target: t, provider: id, baseURL }) > 0);
-    if (!n && !byBase) continue;
-    state = restoreModels(state, { target: t, provider: id, models });
-    for (const baseURL of urls) state = restoreModels(state, { target: t, provider: id, baseURL, models });
-    found.push(`${t}${models.length ? ` (${models.join(", ")})` : ""}`);
+    const previous = modelCount(state);
+    for (const selector of selectors.get(t))
+      state = restoreModels(state, { target: t, ...selector, models });
+    if (modelCount(state) !== previous)
+      found.push(`${t}${models.length ? ` (${models.join(", ")})` : ""}`);
   }
   if (found.length && !flags["dry-run"]) writeState(state);
   console.log(`restore ${id}${models.length ? ` --model ${models.join(", ")}` : ""}: ${found.length ? `${found.join(", ")} — restored` : "nothing to restore"}`);
@@ -3546,11 +3895,12 @@ function cmdRestore(id) {
 }
 
 async function cmdSync() {
-  const target = flags.target || "all";
+  const requested = flags.target || "all";
   const written = [];
-  if (!["all", "opencode", "hermes", "dsh"].includes(target)) die(`bad --target "${target}" (all|opencode|hermes|dsh)`);
-  if (flags.provider && target !== "all" && target !== "opencode")
+  if (!["all", "opencode", "hermes", "dsh"].includes(requested)) die(`bad --target "${requested}" (all|opencode|hermes|dsh)`);
+  if (flags.provider && requested !== "all" && requested !== "opencode")
     die(`--provider is only for the opencode target — use --target all|opencode`);
+  const target = flags.provider ? "opencode" : requested;
   if (flags.profile !== undefined && target !== "all" && target !== "dsh")
     die(`--profile is only for the dsh target — it does nothing for --target ${target}`);
   // --dry-run always wins: a "report what would change" run must never write,
@@ -3561,16 +3911,19 @@ async function cmdSync() {
   // hermes-only (or opencode-only) machine still syncs what it has. The opencode
   // config is optional for hermes anyway — it is only used to borrow API keys.
   const haveOc = existsSync(CFG);
-  // a fresh OpenCode 2.x install has no config at all; `--target opencode` is
-  // an explicit request, so it creates one (like `add` does), while a missing
-  // config on an uninstalled machine stays an error
+  // Only a named provider needs an existing config. An explicit OpenCode
+  // target may instead be populated from another installed harness by mesh.
   if (!haveOc && flags.provider) die(`no ${CFG}\nadd a provider first: provider-sync add <id> <baseURL>`);
-  if (!haveOc && target === "opencode" && !opencodeInstalled()) die(`no ${CFG}\nadd a provider first: provider-sync add <id> <baseURL>`);
   const cfg = haveOc ? loadCfg() : {};
   const auth = loadAuth();
   const state = readState();
+  const meshState = { listings: new Map() };
   const wantOc = target === "all" || target === "opencode";
-  if (wantOc && !haveOc) opencodeAbsent("opencode ", true);
+  if (wantOc && !haveOc) {
+    if (target === "opencode" && !opencodeInstalled())
+      console.log(`opencode (${disp(CFG)}): no config file — mesh can import a provider here`);
+    else opencodeAbsent("opencode ", true);
+  }
   if (wantOc && haveOc) {
     const disabled = new Set(cfg.disabled_providers || []);
     const out = numFlag(flags.output, 1) ?? 65536;
@@ -3588,7 +3941,7 @@ async function cmdSync() {
       const { shape, entry } = providerShape(cfg, id);
       if (!entry) return { id, err: "provider entry is not an object" };
       const base = entryBaseURL(shape, entry);
-      if (!base) return { id, err: "no baseURL in config" };
+      if (!base) return flags.provider ? { id, err: "no baseURL in config" } : { id, skipped: "no baseURL in config" };
       const own = credentialFor(id, auth, cfg);
       const key = own.key || flags.key || null; // a readable key, or one passed for this run
       const pr = await probeCached(base, key);
@@ -3612,13 +3965,21 @@ async function cmdSync() {
               : `${r.id}: AUTH 401 — key missing or invalid`);
         continue;
       }
-      if (r.err) { console.log(`${r.id}: ERROR — ${r.err}`); continue; }
+      if (r.skipped) { console.log(`${r.id}: ${r.skipped} — skipped`); continue; }
+      if (r.err) {
+        console.error(`${r.id}: ERROR — ${r.err}`);
+        if (flags.provider) process.exitCode = 1;
+        continue;
+      }
       const notes = [];
       const { shape: pshape, entry: pentry } = providerShape(cfg, r.id);
       const cur = pentry?.models || {};
+      rememberMeshListing(meshState, "opencode", r.id, r.base, r.server);
       const visible = filterServerModels(r.server, state, { target: "opencode", provider: r.id, baseURL: r.base });
-      const ctxMap = await resolveCtxs(visible.server, { ctxFlag, mode, notes, existing: Object.keys(cur) });
-      const res = reconcile(cur, visible.server, { out, ctxMap, notes, shape: pshape });
+      const ctxMap = await resolveCtxs(visible.server, { ctxFlag, mode, notes, existing: cur, shape: pshape });
+      // A prompt hint is not a configured context. In a preview mesh sees
+      // only the limits that were reported, already recorded or explicitly set.
+      const res = reconcile(cur, visible.server, { out, ctxMap: apply || ctxFlag !== undefined ? ctxMap : {}, notes, shape: pshape });
       const n = visible.server.filter((m) => !m.skip).length;
       console.log(`${r.id} (${r.kind}, ${r.base}): ${n} on server, ${Object.keys(cur).length} in config`);
       if (visible.hidden.length) notes.push(`${visible.hidden.length} model(s) hidden by provider-sync remove`);
@@ -3631,12 +3992,12 @@ async function cmdSync() {
       const total = res.added.length + res.ctx.length + res.mods.length + res.removed.length + res.dates.length;
       if (!total) { console.log("  in sync"); continue; }
       changes += total;
-      if (apply) { pentry.models = res.models; console.log(`  APPLIED ${total} change(s)`); }
+      pentry.models = res.models;
     }
     if (apply && changes) {
       try {
         saveCfg(cfg);
-        reportValidate(cfg);
+        console.log(`  APPLIED ${changes} change(s)`);
         written.push(`  opencode  ${disp(CFG)}  ${changes} change(s)`);
       } catch (e) {
         console.error(`error: opencode config not written: ${e.message}`);
@@ -3647,7 +4008,7 @@ async function cmdSync() {
   }
   if (target === "all" || target === "hermes") {
     let hr = null;
-    try { hr = await syncHermes({ apply, ocCfg: cfg, ocAuth: auth }); }
+    try { hr = await syncHermes({ apply, ocCfg: cfg, ocAuth: auth, meshState }); }
     catch (e) {
       // e.g. an unwritable config.yaml: report it, keep going, fail the exit code
       console.error(`error: ${e.message}`);
@@ -3659,7 +4020,7 @@ async function cmdSync() {
   }
   if (target === "all" || target === "dsh") {
     let dr = null;
-    try { dr = await syncDsh({ apply }); }
+    try { dr = await syncDsh({ apply, meshState }); }
     catch (e) {
       // e.g. an unwritable patch file: report it, keep going, fail the exit code
       console.error(`error: ${e.message}`);
@@ -3669,7 +4030,8 @@ async function cmdSync() {
     if (dr?.status === "applied") written.push(`  dsh       ${disp(dr.file)}  ${dr.changes} change(s) in ${dr.providers} provider(s)`);
     else if (dr && ["absent", "empty", "refused", "overridden"].includes(dr.status)) written.push(`  dsh       ${disp(DSH_HOME)}  skipped — ${dr.why}`);
   }
-  const mesh = await runMesh({ apply, target, auth, state, out: numFlag(flags.output, 1) ?? 65536 });
+  if (!apply && haveOc) meshState.ocCfg = cfg;
+  const mesh = await runMesh({ apply, target, auth, state, meshState, out: numFlag(flags.output, 1) ?? 65536 });
   if (mesh.summary) console.log(`mesh: ${mesh.summary}`);
   if (mesh.report.length) {
     console.log("mesh:");
@@ -3680,43 +4042,128 @@ async function cmdSync() {
 }
 
 // ---------- run lock ----------
-// two mutating runs at once would race on read-modify-write and on the backup
-// file, so a writer takes an exclusive lock for the whole command
-// kept in the temp dir, keyed by the config it guards: a run on a machine where
-// OpenCode is not installed must not create ~/.config/opencode just to lock
-const LOCK = path.join(os.tmpdir(), `provider-sync-${createHash("sha1").update(CFG_DIR).digest("hex").slice(0, 10)}.lock`);
-export function lockHeld() {
-  if (!existsSync(LOCK)) return 0;
-  const pid = parseInt(readFileSync(LOCK, "utf8").trim(), 10);
-  if (!pid || pid === process.pid) return 0;
+const legacyHash = createHash("sha1").update(CFG_DIR).digest("hex").slice(0, 10);
+const configLock = path.join(os.tmpdir(), `provider-sync-${legacyHash}.lock`);
+
+// A file may not exist yet, or its parent may itself be a symlink. Resolve
+// the existing prefix without creating directories just to take a lock.
+function lockTarget(file) {
+  let dst = file;
   try {
-    process.kill(pid, 0); // signal 0 only checks that the pid exists
-    return pid;
+    dst = writeTarget(file);
+    return realpathSync.native(dst);
   } catch (e) {
-    return e.code === "EPERM" ? pid : 0; // alive but not ours
+    const parent = path.dirname(dst);
+    if (e.code === "ENOENT" && parent !== dst) return path.join(lockTarget(parent), path.basename(dst));
+    // An unusable harness path must not prevent a write to another harness.
+    return path.resolve(dst);
   }
 }
+function storeLockFiles() {
+  // The original PID file stays in the caller's temp directory. Store locks
+  // need a common temp directory even when two launchers override TMPDIR/TEMP.
+  const dir = process.platform === "win32"
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.userInfo().homedir, "AppData", "Local"), "Temp")
+    : "/tmp";
+  const files = new Set();
+  const foldCase = process.platform === "win32" || process.platform === "darwin";
+  for (const file of [CFG, HERMES_CFG, STATE_FILE, DSH_HOME, DSH_SETTINGS, DSH_STORE, ...dshProfiles().map(dshPatchPath)]) {
+    const target = lockTarget(file);
+    const key = foldCase ? target.normalize().toLowerCase() : target;
+    const hash = createHash("sha256").update(key).digest("hex");
+    files.add(path.join(dir, `provider-sync-store-${hash}.lock`));
+  }
+  return [...files].sort();
+}
+
+// null = absent, 0 = garbage or dead owner, positive = live (including self).
+function liveLockOwner(file) {
+  let text;
+  try { text = readFileSync(file, "utf8").trim(); }
+  catch (e) { if (e.code === "ENOENT") return null; throw e; }
+  const pid = Number(text);
+  if (!/^\d+$/.test(text) || pid <= 0 || pid > 0x7fffffff) return 0;
+  try {
+    process.kill(pid, 0);
+    return pid;
+  } catch (e) {
+    if (e.code === "ESRCH") return 0;
+    if (e.code === "EPERM") return pid;
+    throw e;
+  }
+}
+export function lockHeld() {
+  for (const file of [configLock, ...storeLockFiles()]) {
+    const pid = liveLockOwner(file);
+    if (pid && pid !== process.pid) return pid;
+  }
+  return 0;
+}
+const acquiredLocks = new Map();
+const ownerFds = [];
+function releasePath(file) {
+  const owner = acquiredLocks.get(file);
+  try {
+    const st = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (st && st.dev === owner.dev && st.ino === owner.ino && readFileSync(file, "utf8") === String(process.pid))
+      unlinkSync(file);
+  } finally { acquiredLocks.delete(file); }
+}
+function publishLock(owner, file) {
+  // link is a single no-replace operation on a fully written PID file.
+  try { linkSync(owner.file, file); }
+  catch (e) { if (e.code === "EEXIST") return false; throw e; }
+  acquiredLocks.set(file, owner.stat);
+  return true;
+}
+function claimLock(owner, file) {
+  if (publishLock(owner, file)) return;
+  const busy = (pid) => new Error(`another provider-sync run is in progress (${pid ? `pid ${pid}` : disp(file)}) — wait for it`);
+  const pid = liveLockOwner(file);
+  if (pid) throw busy(pid);
+
+  // Only one contender may inspect and unlink an abandoned generation. If a
+  // process died during takeover, its recovery lock is reclaimed the same way.
+  const guard = file + ".reap";
+  claimLock(owner, guard);
+  try {
+    const current = liveLockOwner(file);
+    if (current) throw busy(current);
+    if (current === 0) unlinkSync(file);
+    if (!publishLock(owner, file)) throw busy(liveLockOwner(file));
+  } finally { releasePath(guard); }
+}
+function claimGroup(files) {
+  const dir = path.dirname(files[0]);
+  const source = path.join(dir, `provider-sync-${process.pid}-${randomUUID()}.owner`);
+  const fd = openSync(source, "wx", 0o600);
+  ownerFds.push(fd); // pin the inode until release, even if someone replaces all its public names
+  try {
+    writeFileSync(fd, String(process.pid));
+    const owner = { file: source, stat: fstatSync(fd, { bigint: true }) };
+    for (const file of files) claimLock(owner, file);
+  } finally { unlinkSync(source); }
+}
 export function acquireLock() {
-  // two passes: the second one is only reached when the first found a stale lock
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const held = lockHeld();
-    if (held) die(`another provider-sync run is in progress (pid ${held}) — wait for it or delete ${disp(LOCK)}`);
-    try {
-      const fd = openSync(LOCK, "wx"); // exclusive create: the atomic part
-      try { writeFileSync(fd, String(process.pid)); } finally { closeSync(fd); }
-      return;
-    } catch (e) {
-      if (e.code !== "EEXIST") throw e;
-      // the file exists. if nobody live owns it, drop it and retry once;
-      // if a live run won the race in between, refuse rather than steal its lock
-      if (attempt === 1 || lockHeld())
-        die(`another provider-sync run is in progress (${disp(LOCK)}) — wait for it or delete that file`);
-      try { unlinkSync(LOCK); } catch {}
-    }
+  if (acquiredLocks.size) return;
+  process.once("exit", releaseLock); // process.exit skips the command's finally
+  try {
+    claimGroup([configLock]);
+    const files = storeLockFiles();
+    // A redirected Windows TEMP need not have populated LocalAppData\Temp.
+    if (process.platform === "win32") mkdirSync(path.dirname(files[0]), { recursive: true });
+    claimGroup(files);
+  } catch (e) {
+    releaseLock();
+    die(e.message);
   }
 }
 export function releaseLock() {
-  try { unlinkSync(LOCK); } catch {}
+  process.off("exit", releaseLock);
+  for (const file of acquiredLocks.keys()) {
+    try { releasePath(file); } catch {} // best effort even on process.exit; attempt every owned path
+  }
+  for (const fd of ownerFds.splice(0)) closeSync(fd);
 }
 // ---------- version ----------
 const VERSION = (() => {
@@ -3816,6 +4263,8 @@ function checkCommandArgs() {
   const extra = pos.length - 1 - spec.args;
   if (extra > 0) die(`unexpected argument "${pos[spec.args + 1]}" — ${spec.usage}`);
   if (extra < 0) die(`usage: ${spec.usage} — see provider-sync help`);
+  if (spec.args && !pos[1].trim()) die(`provider id must not be blank — ${spec.usage}`);
+  if (cmd === "add" && !pos[2].trim()) die(`baseURL must not be blank — ${spec.usage}`);
 }
 
 // ---------- main ----------
@@ -3857,7 +4306,9 @@ try {
       if (locked) acquireLock();
       try { cmdRemove(pos[1]); } finally { if (locked) releaseLock(); }
     } else if (cmd === "restore") {
-      cmdRestore(pos[1]);
+      const locked = !flags["dry-run"];
+      if (locked) acquireLock();
+      try { cmdRestore(pos[1]); } finally { if (locked) releaseLock(); }
     } else if (cmd === "migrate") {
       const locked = !!flags.apply && !flags["dry-run"];
       if (locked) acquireLock();

@@ -1,4 +1,4 @@
-// The post-write validator against OpenCode's published schema
+// The pre-write validator against OpenCode's published schema
 // (https://opencode.ai/config.json): every model map sets
 // additionalProperties:false, so an unknown key really is an error — but so is
 // calling a key OpenCode accepts "unknown". A false error on a valid config
@@ -72,4 +72,15 @@ test("native: a 2.x model entry is checked against its own schema", () => {
 test("both shapes: a model entry that is not an object is reported", () => {
   assert.deepEqual(validate(legacy({ m: "nope" })), ["p/m: model entry is not an object"]);
   assert.deepEqual(validate(native({ m: null })), ["p/m: model entry is not an object"]);
+});
+
+test("native: Model.Type accepts built-in and provider-specific string types", () => {
+  for (const type of ["chat", "decision", "image", "video", "realtime", "embedding", "transcription", "rerank"])
+    assert.deepEqual(validate(native({ m: { type } })), []);
+  assert.ok(validate(native({ m: { type: 42 } })).length);
+});
+
+test("native: freeform only accepts the documented tool formats", () => {
+  assert.deepEqual(validate(native({ m: { capabilities: { freeform: ["text", "regex", "lark"] } } })), []);
+  assert.ok(validate(native({ m: { capabilities: { freeform: ["other"] } } })).length);
 });

@@ -91,6 +91,14 @@ const OC_WITH = (base = ocUrl, key = "K1") => JSON.stringify({
 
 const syncEnv = async (home, args, env) => flat(await runCliAsyncP(home, ["sync", ...args], env));
 
+test("migrating an OpenAI-compatible provider keeps it usable as a mesh source", async () => {
+  const home = homeWith({ ".config/opencode/opencode.jsonc": OC_WITH(), ".hermes/config.yaml": "providers: {}\n" });
+  await runCliAsyncP(home, ["migrate", "--target=opencode", "--apply"]);
+  const imported = await sync(home, ["--target=hermes", "--apply"]);
+  assert.match(imported, /hermes \+ oc /);
+  assert.match(read(home, ".hermes/config.yaml"), /oc-2:/);
+});
+
 test("a Hermes-only provider appears in OpenCode with its models and key", async () => {
   const home = homeWith({ ".hermes/config.yaml": hermesWith(url), ".config/opencode/opencode.jsonc": OC_EMPTY });
   const out = await sync(home, ["--apply", "--target", "opencode"]);
@@ -510,6 +518,7 @@ test("a symlinked OpenCode config stays a symlink", async () => {
 
 test("an installed 2.x OpenCode with no config gets a native one", async () => {
   const home = homeWith({
+    ".config/opencode/cli.json": "{}",
     ".local/share/opencode/opencode.db": "",
     ".hermes/config.yaml": hermesWith(url),
   });

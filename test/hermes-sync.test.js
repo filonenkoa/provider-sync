@@ -16,6 +16,11 @@ const homes = [];
 
 before(async () => {
   server = http.createServer((q, s) => {
+    if (q.url === "/no-context/v1/models") {
+      s.setHeader("content-type", "application/json");
+      s.end(JSON.stringify({ data: [{ id: "fresh" }, { id: "@cf/model" }] }));
+      return;
+    }
     if (q.url === "/v1/models") {
       if (q.headers.authorization === "Bearer SECRET") {
         s.setHeader("content-type", "application/json");
@@ -142,8 +147,11 @@ test("a mapping entry provider-sync cannot rewrite is refused, not mangled", asy
     api_key: dummy
 `;
   const home = homeWith({ ".hermes/config.yaml": commented });
-  const out = flat(await runCliAsyncP(home, ["add", "mm", url, "--key", "SECRET", "--target", "hermes"]));
-  assert.match(out, /hermes .* skipped — providers: line 4: a comment inside the "h1" entry/);
+  await assert.rejects(() => runCliAsyncP(home, ["add", "mm", url, "--key", "SECRET", "--target", "hermes"]), (err) => {
+    assert.equal(err.code, 1);
+    assert.match(flat(err.stdout), /hermes .* skipped — providers: line 4: a comment inside the "h1" entry/);
+    return true;
+  });
   assert.equal(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), commented);
   assert.match(flat(runCli(home, ["list", "--target", "hermes"])), /note: providers: line 4: a comment/);
 });
@@ -523,4 +531,122 @@ test("sync keeps a default_model the server still lists, even when it is not fir
     const cfg = readFileSync(inHome(home, ".hermes/config.yaml"), "utf8");
     assert.match(cfg, / {4}default_model: m2\n/);
   } finally { second.close(); }
+});
+
+test("default-only sync changes just the provider default, preserving cached context, extra fields and order", async () => {
+  const endpoint = url.replace("/v1", "/no-context/v1");
+  const doc = `model:
+  default: untouched
+providers:
+  server:
+    api: ${endpoint}
+    default_model: gone
+    models:
+      "@cf/model": {context_length: 8192, label: local}
+      fresh: {}
+    models_discovered: false
+`;
+  const home = homeWith({ ".hermes/config.yaml": doc });
+  const report = flat(await runCliAsyncP(home, ["sync", "--target", "hermes"]));
+  assert.match(report, /1 change\(s\) pending/);
+  assert.doesNotMatch(report, /will be dropped/);
+  const out = flat(await runCliAsyncP(home, ["sync", "--target", "hermes", "--apply"]));
+  assert.match(out, /APPLIED 1 change\(s\)/);
+  assert.equal(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), doc.replace("default_model: gone", "default_model: fresh"));
+});
+
+test("catalog drift preserves a surviving model's cached context when the endpoint omits it", async () => {
+  const endpoint = url.replace("/v1", "/no-context/v1");
+  const home = homeWith({ ".hermes/config.yaml": `providers:
+  server:
+    api: ${endpoint}
+    models:
+      "@cf/model":
+        context_length: 8192
+      stale: {}
+` });
+  const out = flat(await runCliAsyncP(home, ["sync", "--target", "hermes", "--apply"]));
+  assert.match(out, /APPLIED 2 change\(s\)/);
+  const yaml = readFileSync(inHome(home, ".hermes/config.yaml"), "utf8");
+  assert.match(yaml, /      "@cf\/model":\n        context_length: 8192\n/);
+  assert.match(yaml, /      fresh: \{\}/);
+  assert.doesNotMatch(yaml, /stale/);
+});
+
+test("mesh cannot move or shadow an incomplete Hermes route by reusing its id", async () => {
+  const doc = "providers:\n  server:\n    name: My unfinished route\n    models:\n      cached: {}\n";
+  const home = homeWith({ ".config/opencode/opencode.jsonc": OC_CFG("server", "SECRET"), ".hermes/config.yaml": doc });
+  await runCliAsyncP(home, ["sync", "--target", "hermes", "--apply"]);
+  const yaml = readFileSync(inHome(home, ".hermes/config.yaml"), "utf8");
+  assert.equal((yaml.match(/^  server:/gm) || []).length, 1);
+  assert.ok(yaml.startsWith(doc), "mesh must not change the existing route");
+});
+
+test("a header-aligned comment cannot hide enabled: false on either provider surface", async () => {
+  const endpoint = url.replace("/v1", "/no-context/v1");
+  const doc = `providers:\n  server:\n    api: ${endpoint}\n  # maintenance\n    enabled: false\n    models: {}\n`
+    + `custom_providers:\n- name: legacy\n  api: ${endpoint}\n# maintenance\n  enabled: false\n  models: {}\n`;
+  const home = homeWith({ ".hermes/config.yaml": doc });
+  const report = flat(await runCliAsyncP(home, ["sync", "--target", "hermes", "--apply"]));
+  assert.equal((report.match(/disabled — skipped/g) || []).length, 2);
+  assert.equal(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), doc);
+});
+
+test("repeated add with --name moves only the legacy route identified by the explicit id", async () => {
+  const personal = "- name: Personal\n  api: http://127.0.0.1:7/personal\n  api_key: personal-key\n  models: {}\n";
+  const doc = "custom_providers:\n" + personal + "- name: src\n  api: http://127.0.0.1:7/src\n  models: {}\n";
+  const home = homeWith({ ".hermes/config.yaml": doc });
+  const add = ["add", "src", url, "--name", "Personal", "--key", "SECRET", "--target", "hermes"];
+  await runCliAsyncP(home, [...add, "--dry-run"]);
+  const file = inHome(home, ".hermes/config.yaml");
+  assert.equal(readFileSync(file, "utf8"), doc);
+  await runCliAsyncP(home, add);
+  const moved = readFileSync(file, "utf8");
+  assert.ok(moved.startsWith("custom_providers:\n" + personal + `- name: src\n  api: ${url}\n`));
+  assert.equal((moved.match(/^- name:/gm) || []).length, 2);
+  await runCliAsyncP(home, add);
+  assert.equal(readFileSync(file, "utf8"), moved);
+});
+
+test("CLI remove preserves a surviving model and its context when its flow label contains a plain apostrophe", () => {
+  const doc = `providers:
+  server:
+    api: ${url}
+    models:
+      keep: {context_length: 8192, label: Bob's model}
+      drop: {}
+`;
+  const home = homeWith({ ".hermes/config.yaml": doc });
+  runCli(home, ["remove", "server", "--model", "drop", "--target", "hermes", "--apply"]);
+  const out = readFileSync(inHome(home, ".hermes/config.yaml"), "utf8");
+  assert.match(out, /      keep:\n        context_length: 8192\n/);
+  assert.doesNotMatch(out, /drop:/);
+});
+
+test("default-only sync refuses a multiline scalar rather than leaving its continuation on the new id", async () => {
+  const doc = `providers:\n  server:\n    api: ${url}\n    api_key: SECRET\n    default_model: gone\n`
+    + "      from cache\n    models:\n      m1: {context_length: 4096}\n"
+    + "custom_providers:\n- model: old\n    folded default\n"
+    + `  name: legacy\n  api: ${url}\n  api_key: SECRET\n  models:\n    m1: {context_length: 4096}\n`;
+  const home = homeWith({ ".hermes/config.yaml": doc });
+  const preview = await runCliAsyncP(home, ["sync", "--target", "hermes"]);
+  const applied = await runCliAsyncP(home, ["sync", "--target", "hermes", "--apply"]);
+  assert.equal(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), doc);
+  for (const report of [preview, applied]) {
+    assert.match(report, /default_model.*multiline/);
+    assert.match(report, /"model:".*multiline/);
+  }
+});
+
+test("remove refuses a catalog when a surviving row cannot be read in full", async () => {
+  for (const rows of [
+    "    - keep\n    -\n      id: cached\n      context_length: 8192\n    - drop\n",
+    "      keep: {context_length: 8192,\n        label: wrapped}\n      drop: {}\n",
+  ]) {
+    const doc = `providers:\n  server:\n    api: ${url}\n    models:\n` + rows;
+    const home = homeWith({ ".hermes/config.yaml": doc });
+    await assert.rejects(runCliAsyncP(home, ["remove", "server", "--model", "drop", "--target", "hermes", "--apply"]),
+      (error) => error.code === 1 && /skipped.*models:/.test(error.stdout));
+    assert.equal(readFileSync(inHome(home, ".hermes/config.yaml"), "utf8"), doc);
+  }
 });
